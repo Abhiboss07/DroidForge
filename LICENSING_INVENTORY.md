@@ -20,6 +20,7 @@
 | `thiserror` | Error types | `MIT OR Apache-2.0` | Static (Rust) | Compatible |
 | `anyhow` | CLI error handling | `MIT OR Apache-2.0` | Static (Rust) | Compatible |
 | `chrono` | UTC ISO-8601 timestamps | `MIT OR Apache-2.0` | Static (Rust) | Compatible |
+| `libc` | Unix `statvfs` disk preflight & `O_NOFOLLOW` | `MIT OR Apache-2.0` | Static (Rust) | Compatible |
 
 *(Exact transitive dependency licenses will be verified via `cargo metadata` / `cargo-license`.)*
 

@@ -257,6 +257,7 @@ fn classify_zip_central_directory<R: Read + Seek>(archive: &ZipArchive<R>) -> De
     let mut has_android_manifest = false;
     let mut has_classes_dex = false;
     let mut has_resources_arsc = false;
+    let mut has_apk_payload_dir = false;
     let mut has_bundle_config = false;
     let mut has_base_manifest = false;
     let mut has_toc_pb = false;
@@ -286,6 +287,9 @@ fn classify_zip_central_directory<R: Read + Seek>(archive: &ZipArchive<R>) -> De
         if name.starts_with("classes") && name.ends_with(".dex") && !name.contains('/') {
             has_classes_dex = true;
         }
+        if name.starts_with("lib/") || name.starts_with("assets/") || name.starts_with("res/") {
+            has_apk_payload_dir = true;
+        }
         if name.ends_with(".apk") {
             has_nested_apk = true;
         }
@@ -304,7 +308,7 @@ fn classify_zip_central_directory<R: Read + Seek>(archive: &ZipArchive<R>) -> De
         }
     }
 
-    if has_android_manifest && (has_classes_dex || has_resources_arsc) {
+    if has_android_manifest && (has_classes_dex || has_resources_arsc || has_apk_payload_dir) {
         DetectedFormat::Apk
     } else if has_bundle_config || has_base_manifest {
         DetectedFormat::Aab

@@ -3,13 +3,15 @@ use crate::identify::{
     DetectedFormat, IdentifyOptions, ZipEocdCheck, identify_file, inspect_zip_eocd_limits,
 };
 use serde::Serialize;
-use std::fs::{self, File};
+use std::collections::HashSet;
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use zip::ZipArchive;
 
 const COPY_BUF_BYTES: usize = 64 * 1024;
 const RATIO_CHECK_MIN_UNCOMPRESSED: u64 = 1024 * 1024; // 1 MiB
+const DEFAULT_RESERVED_DISK_MARGIN_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ExtractOptions {
@@ -17,7 +19,9 @@ pub struct ExtractOptions {
     pub max_file_bytes: u64,
     pub max_files: usize,
     pub max_compression_ratio: u64,
+    pub reserved_disk_margin_bytes: u64,
     pub dry_run: bool,
+    pub show_progress: bool,
 }
 
 impl Default for ExtractOptions {
@@ -27,9 +31,22 @@ impl Default for ExtractOptions {
             max_file_bytes: 512 * 1024 * 1024,       // 512 MiB
             max_files: 50_000,
             max_compression_ratio: 100,
+            reserved_disk_margin_bytes: DEFAULT_RESERVED_DISK_MARGIN_BYTES,
             dry_run: false,
+            show_progress: false,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DiskPreflight {
+    pub estimated_uncompressed_bytes: u64,
+    pub estimate_complete: bool,
+    pub reserved_margin_bytes: u64,
+    pub estimated_required_bytes: u64,
+    pub available_disk_bytes: Option<u64>,
+    pub fits_on_disk: Option<bool>,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -41,6 +58,7 @@ pub struct ExtractReport {
     pub files_extracted: usize,
     pub dirs_created: usize,
     pub bytes_written: u64,
+    pub preflight: DiskPreflight,
 }
 
 pub fn extract_archive(
@@ -69,6 +87,54 @@ pub fn extract_archive(
         other => Err(DroidForgeError::UnsupportedArchiveFormat(format!(
             "{other:?} cannot be safely extracted by built-in Phase 2 extractors"
         ))),
+    }
+}
+
+fn build_preflight(
+    out_dir: &Path,
+    estimated_uncompressed_bytes: u64,
+    estimate_complete: bool,
+    warnings: Vec<String>,
+    options: &ExtractOptions,
+) -> DiskPreflight {
+    let estimated_required_bytes =
+        estimated_uncompressed_bytes.saturating_add(options.reserved_disk_margin_bytes);
+    let available_disk_bytes = query_available_disk_bytes(out_dir);
+    let fits_on_disk = available_disk_bytes.map(|avail| avail >= estimated_required_bytes);
+
+    DiskPreflight {
+        estimated_uncompressed_bytes,
+        estimate_complete,
+        reserved_margin_bytes: options.reserved_disk_margin_bytes,
+        estimated_required_bytes,
+        available_disk_bytes,
+        fits_on_disk,
+        warnings,
+    }
+}
+
+fn query_available_disk_bytes(path: &Path) -> Option<u64> {
+    let mut probe = path;
+    while !probe.exists() {
+        probe = probe.parent()?;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = CString::new(probe.as_os_str().as_bytes()).ok()?;
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+        if rc == 0 {
+            return Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64));
+        }
+        None
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = probe;
+        None
     }
 }
 
@@ -148,13 +214,16 @@ fn extract_zip(
         )));
     }
 
-    let canon_out = prepare_output_dir(out_dir, options.dry_run)?;
-    let mut files_extracted = 0usize;
-    let mut dirs_created = 0usize;
-    let mut total_written = 0u64;
+    // Pass 1: Pre-validate all entry paths, duplicates/case-collisions, symlinks, and bomb limits
+    let mut seen_paths = HashSet::with_capacity(archive.len());
+    let mut estimated_bytes = 0u64;
+    let mut estimate_complete = true;
+    let mut warnings = Vec::new();
+    let mut planned_files = 0usize;
+    let mut planned_dirs = 0usize;
 
     for idx in 0..archive.len() {
-        let mut entry = archive.by_index(idx).map_err(|e| {
+        let entry = archive.by_index(idx).map_err(|e| {
             DroidForgeError::Archive(format!("failed reading ZIP entry {idx}: {e}"))
         })?;
 
@@ -166,31 +235,89 @@ fn extract_zip(
         }
 
         let rel_path = sanitize_entry_path(entry.name())?;
+        let norm_key = rel_path.to_string_lossy().to_ascii_lowercase();
+        if !seen_paths.insert(norm_key) {
+            return Err(DroidForgeError::SecurityViolation(format!(
+                "duplicate or case-colliding archive entry path: {}",
+                entry.name()
+            )));
+        }
 
         if entry.is_dir() {
-            if !options.dry_run {
-                let target = out_dir.join(&rel_path);
-                ensure_safe_dir(&target, canon_out.as_deref().unwrap())?;
-            }
-            dirs_created += 1;
+            planned_dirs += 1;
             continue;
         }
 
         let declared_size = entry.size();
         let compressed_size = entry.compressed_size();
+        if declared_size == 0 && compressed_size > 0 {
+            estimate_complete = false;
+            warnings.push(format!(
+                "entry '{}' has compressed data ({compressed_size} bytes) with 0 declared size; estimate incomplete",
+                entry.name()
+            ));
+        }
+
         check_declared_bomb(
             declared_size,
             compressed_size,
-            total_written,
+            estimated_bytes,
             options,
             entry.name(),
         )?;
+        estimated_bytes = estimated_bytes
+            .checked_add(declared_size)
+            .ok_or_else(|| DroidForgeError::SecurityViolation("byte counter overflow".into()))?;
+        planned_files += 1;
+    }
 
-        if options.dry_run {
-            total_written = total_written.checked_add(declared_size).ok_or_else(|| {
-                DroidForgeError::SecurityViolation("byte counter overflow".into())
-            })?;
-            files_extracted += 1;
+    let preflight = build_preflight(
+        out_dir,
+        estimated_bytes,
+        estimate_complete,
+        warnings,
+        options,
+    );
+
+    if options.dry_run {
+        let _ = prepare_output_dir(out_dir, true)?;
+        return Ok(ExtractReport {
+            input_path: input_path.display().to_string(),
+            output_dir: out_dir.display().to_string(),
+            detected_format: format,
+            dry_run: true,
+            files_extracted: planned_files,
+            dirs_created: planned_dirs,
+            bytes_written: estimated_bytes,
+            preflight,
+        });
+    }
+
+    if preflight.fits_on_disk == Some(false) {
+        return Err(DroidForgeError::Archive(format!(
+            "insufficient disk space: required {} bytes (including {} margin), available {} bytes",
+            preflight.estimated_required_bytes,
+            preflight.reserved_margin_bytes,
+            preflight.available_disk_bytes.unwrap_or(0)
+        )));
+    }
+
+    // Pass 2: Safe atomic streaming extraction
+    let canon_out = prepare_output_dir(out_dir, false)?;
+    let mut files_extracted = 0usize;
+    let mut dirs_created = 0usize;
+    let mut total_written = 0u64;
+
+    for idx in 0..archive.len() {
+        let mut entry = archive.by_index(idx).map_err(|e| {
+            DroidForgeError::Archive(format!("failed reading ZIP entry {idx}: {e}"))
+        })?;
+
+        let rel_path = sanitize_entry_path(entry.name())?;
+        if entry.is_dir() {
+            let target = out_dir.join(&rel_path);
+            ensure_safe_dir(&target, canon_out.as_deref().unwrap())?;
+            dirs_created += 1;
             continue;
         }
 
@@ -200,7 +327,18 @@ fn extract_zip(
         }
         reject_if_existing_symlink(&target_path)?;
 
-        let written = stream_bounded_write(&mut entry, &target_path, total_written, options)?;
+        if options.show_progress {
+            eprintln!(
+                "[{}/{}] Extracting {} ({} bytes)...",
+                files_extracted + 1,
+                planned_files,
+                rel_path.display(),
+                entry.size()
+            );
+        }
+
+        let written =
+            stream_atomic_bounded_write(&mut entry, &target_path, idx, total_written, options)?;
         total_written = total_written
             .checked_add(written)
             .ok_or_else(|| DroidForgeError::SecurityViolation("byte counter overflow".into()))?;
@@ -211,10 +349,11 @@ fn extract_zip(
         input_path: input_path.display().to_string(),
         output_dir: out_dir.display().to_string(),
         detected_format: format,
-        dry_run: options.dry_run,
+        dry_run: false,
         files_extracted,
         dirs_created,
         bytes_written: total_written,
+        preflight,
     })
 }
 
@@ -223,12 +362,6 @@ fn extract_7z(
     out_dir: &Path,
     options: &ExtractOptions,
 ) -> Result<ExtractReport> {
-    let canon_out = prepare_output_dir(out_dir, options.dry_run)?;
-    let mut files_extracted = 0usize;
-    let mut dirs_created = 0usize;
-    let mut total_written = 0u64;
-    let mut entry_count = 0usize;
-
     let file = File::open(input_path)?;
     let mut reader = BufReader::new(file);
     let archive = sevenz_rust2::Archive::read(&mut reader, &sevenz_rust2::Password::empty())
@@ -242,15 +375,21 @@ fn extract_7z(
         )));
     }
 
-    // Pre-validate all 7z paths, symlinks, and declared sizes before any decompression
+    let mut seen_paths = HashSet::with_capacity(archive.files.len());
+    let mut estimated_bytes = 0u64;
+    let mut planned_files = 0usize;
+    let mut planned_dirs = 0usize;
+
     for entry in &archive.files {
-        entry_count += 1;
-        if entry_count > options.max_files {
-            return Err(DroidForgeError::SecurityViolation(
-                "7z entry count exceeds max_files limit".to_string(),
-            ));
+        if entry.is_directory && entry.name.is_empty() {
+            continue;
         }
-        // Check Windows reparse point (0x0400) and POSIX symlink mode (upper 16 bits)
+        if entry.is_anti_item {
+            return Err(DroidForgeError::SecurityViolation(format!(
+                "refusing 7z anti-item entry: {}",
+                entry.name
+            )));
+        }
         let unix_mode = entry.windows_attributes >> 16;
         let is_reparse_point = (entry.windows_attributes & 0x0400) != 0;
         if entry.has_windows_attributes
@@ -261,47 +400,66 @@ fn extract_7z(
                 entry.name
             )));
         }
-        if entry.is_directory && entry.name.is_empty() {
-            continue;
+        let rel_path = sanitize_entry_path(&entry.name)?;
+        let norm_key = rel_path.to_string_lossy().to_ascii_lowercase();
+        if !seen_paths.insert(norm_key) {
+            return Err(DroidForgeError::SecurityViolation(format!(
+                "duplicate or case-colliding 7z entry path: {}",
+                entry.name
+            )));
         }
-        let _ = sanitize_entry_path(&entry.name)?;
-        if !entry.is_directory {
+        if entry.is_directory {
+            planned_dirs += 1;
+        } else {
             check_declared_bomb(
                 entry.size,
                 entry.compressed_size,
-                total_written,
+                estimated_bytes,
                 options,
                 &entry.name,
             )?;
+            estimated_bytes = estimated_bytes.checked_add(entry.size).ok_or_else(|| {
+                DroidForgeError::SecurityViolation("byte counter overflow".into())
+            })?;
+            planned_files += 1;
         }
     }
 
+    let preflight = build_preflight(out_dir, estimated_bytes, true, Vec::new(), options);
+
     if options.dry_run {
-        for entry in &archive.files {
-            if entry.is_directory {
-                dirs_created += 1;
-            } else {
-                total_written = total_written.checked_add(entry.size).ok_or_else(|| {
-                    DroidForgeError::SecurityViolation("byte counter overflow".into())
-                })?;
-                files_extracted += 1;
-            }
-        }
+        let _ = prepare_output_dir(out_dir, true)?;
         return Ok(ExtractReport {
             input_path: input_path.display().to_string(),
             output_dir: out_dir.display().to_string(),
             detected_format: DetectedFormat::SevenZip,
             dry_run: true,
-            files_extracted,
-            dirs_created,
-            bytes_written: total_written,
+            files_extracted: planned_files,
+            dirs_created: planned_dirs,
+            bytes_written: estimated_bytes,
+            preflight,
         });
     }
 
-    // Stream decompress using sevenz-rust2 BlockDecoder
+    if preflight.fits_on_disk == Some(false) {
+        return Err(DroidForgeError::Archive(format!(
+            "insufficient disk space: required {} bytes (including {} margin), available {} bytes",
+            preflight.estimated_required_bytes,
+            preflight.reserved_margin_bytes,
+            preflight.available_disk_bytes.unwrap_or(0)
+        )));
+    }
+
+    let canon_out = prepare_output_dir(out_dir, false)?;
+    let mut files_extracted = 0usize;
+    let mut dirs_created = 0usize;
+    let mut total_written = 0u64;
+    let mut idx = 0usize;
+
     let file2 = File::open(input_path)?;
     let mut reader2 = BufReader::new(file2);
     sevenz_rust2::decompress_with_extract_fn(&mut reader2, out_dir, |entry, reader, dest| {
+        let _ = dest;
         if entry.is_directory && entry.name.is_empty() {
             return Ok(true);
         }
@@ -324,9 +482,18 @@ fn extract_7z(
         reject_if_existing_symlink(&target)
             .map_err(|e| sevenz_rust2::Error::Other(e.to_string().into()))?;
 
-        // Ignore `dest` and write strictly to our sanitized `target`
-        let _ = dest;
-        let written = stream_bounded_write(reader, &target, total_written, options)
+        if options.show_progress {
+            eprintln!(
+                "[{}/{}] Extracting {} ({} bytes)...",
+                files_extracted + 1,
+                planned_files,
+                rel_path.display(),
+                entry.size
+            );
+        }
+
+        idx += 1;
+        let written = stream_atomic_bounded_write(reader, &target, idx, total_written, options)
             .map_err(|e| sevenz_rust2::Error::Other(e.to_string().into()))?;
         total_written = total_written
             .checked_add(written)
@@ -344,6 +511,7 @@ fn extract_7z(
         files_extracted,
         dirs_created,
         bytes_written: total_written,
+        preflight,
     })
 }
 
@@ -386,40 +554,70 @@ fn check_declared_bomb(
     Ok(())
 }
 
-fn stream_bounded_write<R: Read + ?Sized>(
+fn stream_atomic_bounded_write<R: Read + ?Sized>(
     reader: &mut R,
     target_path: &Path,
+    entry_idx: usize,
     total_written: u64,
     options: &ExtractOptions,
 ) -> Result<u64> {
     let remaining_total = options.max_total_bytes.saturating_sub(total_written);
     let entry_limit = options.max_file_bytes.min(remaining_total);
 
-    let out_file = File::create(target_path)?;
-    let mut writer = BufWriter::new(out_file);
-    let mut bounded = reader.take(entry_limit.saturating_add(1));
-    let mut buf = vec![0u8; COPY_BUF_BYTES];
-    let mut written = 0u64;
+    let parent = target_path.parent().ok_or_else(|| {
+        DroidForgeError::Archive("target path has no parent directory".to_string())
+    })?;
+    let tmp_path = parent.join(format!(
+        ".droidforge_part_{}_{}",
+        std::process::id(),
+        entry_idx
+    ));
 
-    loop {
-        let n = bounded.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        written += n as u64;
-        if written > entry_limit {
-            drop(writer);
-            let _ = fs::remove_file(target_path);
-            return Err(DroidForgeError::SecurityViolation(format!(
-                "decompressed stream exceeded safety byte limit ({entry_limit} bytes) at {}",
-                target_path.display()
-            )));
-        }
-        writer.write_all(&buf[..n])?;
+    let mut open_opts = OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.custom_flags(libc::O_NOFOLLOW);
     }
+    let out_file = open_opts.open(&tmp_path)?;
 
-    writer.flush()?;
-    Ok(written)
+    let write_res: Result<u64> = (|| {
+        let mut writer = BufWriter::new(out_file);
+        let mut bounded = reader.take(entry_limit.saturating_add(1));
+        let mut buf = vec![0u8; COPY_BUF_BYTES];
+        let mut written = 0u64;
+
+        loop {
+            let n = bounded.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            written += n as u64;
+            if written > entry_limit {
+                return Err(DroidForgeError::SecurityViolation(format!(
+                    "decompressed stream exceeded safety byte limit ({entry_limit} bytes) at {}",
+                    target_path.display()
+                )));
+            }
+            writer.write_all(&buf[..n])?;
+        }
+
+        writer.flush()?;
+        Ok(written)
+    })();
+
+    match write_res {
+        Ok(written) => {
+            reject_if_existing_symlink(target_path)?;
+            fs::rename(&tmp_path, target_path)?;
+            Ok(written)
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_path);
+            Err(e)
+        }
+    }
 }
 
 fn ensure_safe_dir(dir: &Path, canon_out: &Path) -> Result<()> {

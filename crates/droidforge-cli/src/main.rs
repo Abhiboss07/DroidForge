@@ -4,6 +4,7 @@ use droidforge_core::archive::{ExtractOptions, extract_archive};
 use droidforge_core::doctor::run_doctor;
 use droidforge_core::error::DroidForgeError;
 use droidforge_core::identify::{IdentifyOptions, identify_file};
+use droidforge_core::inspect::{InspectionDetails, inspect_package};
 use droidforge_core::report::JsonEnvelope;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -48,12 +49,26 @@ enum Commands {
         /// Maximum total decompressed bytes allowed (default: 2 GiB)
         #[arg(long)]
         max_bytes: Option<u64>,
+        /// Maximum single-entry decompressed bytes allowed (default: 512 MiB)
+        #[arg(long)]
+        max_file_bytes: Option<u64>,
         /// Maximum number of entries allowed (default: 50000)
         #[arg(long)]
         max_files: Option<usize>,
-        /// Validate paths and limits without writing files to disk
+        /// Validate paths, disk space, and limits without writing files to disk
         #[arg(long)]
         dry_run: bool,
+        /// Suppress progress output on stderr
+        #[arg(long)]
+        quiet: bool,
+        /// Output machine-readable JSON to stdout
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect Android package metadata (APK, APKS, XAPK, AAB) without executing code
+    Inspect {
+        /// Path to the Android package to inspect
+        file: PathBuf,
         /// Output machine-readable JSON to stdout
         #[arg(long)]
         json: bool,
@@ -151,16 +166,22 @@ fn run() -> Result<ExitCode> {
             file,
             out,
             max_bytes,
+            max_file_bytes,
             max_files,
             dry_run,
+            quiet,
             json,
         } => {
             let mut opts = ExtractOptions {
                 dry_run,
+                show_progress: !json && !quiet && !dry_run,
                 ..ExtractOptions::default()
             };
             if let Some(mb) = max_bytes {
                 opts.max_total_bytes = mb;
+            }
+            if let Some(mfb) = max_file_bytes {
+                opts.max_file_bytes = mfb;
             }
             if let Some(mf) = max_files {
                 opts.max_files = mf;
@@ -173,7 +194,7 @@ fn run() -> Result<ExitCode> {
                 println!(
                     "{} {} ({:?})",
                     if report.dry_run {
-                        "Validated (dry-run):"
+                        "Extraction Plan (dry-run):"
                     } else {
                         "Extracted:"
                     },
@@ -184,6 +205,92 @@ fn run() -> Result<ExitCode> {
                 println!("  Files:      {}", report.files_extracted);
                 println!("  Dirs:       {}", report.dirs_created);
                 println!("  Bytes:      {}", report.bytes_written);
+                println!(
+                    "  Disk Plan:  est_req={} B, avail={:?} B, fits={:?}, complete={}",
+                    report.preflight.estimated_required_bytes,
+                    report.preflight.available_disk_bytes,
+                    report.preflight.fits_on_disk,
+                    report.preflight.estimate_complete
+                );
+                for w in &report.preflight.warnings {
+                    println!("  WARNING:    {w}");
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Inspect { file, json } => {
+            let report = inspect_package(&file)?;
+            if json {
+                let envelope = JsonEnvelope::new("inspect", &report);
+                println!("{}", serde_json::to_string_pretty(&envelope)?);
+            } else {
+                println!(
+                    "Inspect: {} ({:?}, {} bytes)",
+                    report.path, report.detected_format, report.size_bytes
+                );
+                match &report.details {
+                    InspectionDetails::Apk(apk) => {
+                        println!(
+                            "  Package:     {}",
+                            apk.package_name.as_deref().unwrap_or("<unknown>")
+                        );
+                        println!(
+                            "  Version:     {} (code {:?})",
+                            apk.version_name.as_deref().unwrap_or("-"),
+                            apk.version_code
+                        );
+                        println!(
+                            "  SDK:         min={:?}, target={:?}",
+                            apk.min_sdk, apk.target_sdk
+                        );
+                        println!("  Permissions: {}", apk.permissions.len());
+                        println!(
+                            "  Components:  {} activities, {} services, {} receivers, {} providers",
+                            apk.activities.len(),
+                            apk.services.len(),
+                            apk.receivers.len(),
+                            apk.providers.len()
+                        );
+                        println!("  DEX Files:   {}", apk.dex_count);
+                        println!("  ABIs:        {:?}", apk.cpu_architectures);
+                        for anom in &apk.structural_anomalies {
+                            println!("  ANOMALY:     {anom}");
+                        }
+                    }
+                    InspectionDetails::Apks(apks) => {
+                        println!(
+                            "  APKS Set:    {} entries, {} APKs (base={}, universal={}, toc.pb={})",
+                            apks.total_entries,
+                            apks.apk_entries.len(),
+                            apks.has_base_apk,
+                            apks.has_universal_apk,
+                            apks.toc_pb_present
+                        );
+                        for entry in &apks.apk_entries {
+                            println!(
+                                "    - {} [{:?}] ({} B)",
+                                entry.archive_path, entry.role, entry.uncompressed_bytes
+                            );
+                        }
+                    }
+                    InspectionDetails::Xapk(xapk) => {
+                        println!(
+                            "  XAPK:        manifest.json={}, {} APKs, {} OBBs",
+                            xapk.manifest_json_present,
+                            xapk.apk_entries.len(),
+                            xapk.obb_entries.len()
+                        );
+                    }
+                    InspectionDetails::Aab(aab) => {
+                        println!(
+                            "  AAB:         BundleConfig.pb={}, modules={:?}",
+                            aab.bundle_config_present, aab.modules
+                        );
+                        for lim in &aab.limitations {
+                            println!("  Note:        {lim}");
+                        }
+                    }
+                }
             }
             Ok(ExitCode::SUCCESS)
         }

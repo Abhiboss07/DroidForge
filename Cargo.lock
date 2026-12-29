@@ -320,6 +320,7 @@ dependencies = [
  "goblin",
  "hex",
  "infer",
+ "libc",
  "serde",
  "serde_json",
  "sevenz-rust2",

@@ -1,5 +1,6 @@
 /target/
 /backups/
+/output/
 *.apks
 *.apk
 *.xapk

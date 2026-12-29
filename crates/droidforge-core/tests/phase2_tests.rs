@@ -138,3 +138,22 @@ fn extract_rejects_unsupported_format_and_7z_works() {
     assert_eq!(rep.files_extracted, 1);
     assert_eq!(fs::read(out_7z.join("hello.txt")).unwrap(), b"hello 7z");
 }
+
+#[test]
+fn extract_blocks_duplicate_and_case_colliding_paths() {
+    let base = temp_dir("dup_case");
+    let archive = base.join("dup.zip");
+    let out = base.join("out");
+
+    build_zip(
+        &archive,
+        &[
+            ("AndroidManifest.xml", b"first"),
+            ("androidmanifest.xml", b"second"),
+        ],
+    );
+
+    let res = extract_archive(&archive, &out, &ExtractOptions::default());
+    assert!(matches!(res, Err(DroidForgeError::SecurityViolation(_))));
+    assert!(!out.join("AndroidManifest.xml").exists());
+}
