@@ -1,0 +1,8 @@
+/target/
+/backups/
+*.apks
+*.apk
+*.xapk
+*.aab
+*.tar.gz
+*.zip
