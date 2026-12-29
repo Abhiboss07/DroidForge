@@ -6,6 +6,7 @@ use droidforge_core::error::DroidForgeError;
 use droidforge_core::identify::{IdentifyOptions, identify_file};
 use droidforge_core::inspect::{InspectionDetails, inspect_package};
 use droidforge_core::report::JsonEnvelope;
+use droidforge_core::verify::{SignatureStatus, VerifyOptions, VerifyOutput, verify_target};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -69,6 +70,17 @@ enum Commands {
     Inspect {
         /// Path to the Android package to inspect
         file: PathBuf,
+        /// Output machine-readable JSON to stdout
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify APK or split-APK directory signatures and file integrity
+    Verify {
+        /// Path to an APK file or a directory of split APKs
+        path: PathBuf,
+        /// Exit with code 5 if verification is incomplete (e.g., apksigner missing)
+        #[arg(long)]
+        strict: bool,
         /// Output machine-readable JSON to stdout
         #[arg(long)]
         json: bool,
@@ -293,6 +305,74 @@ fn run() -> Result<ExitCode> {
                 }
             }
             Ok(ExitCode::SUCCESS)
+        }
+        Commands::Verify { path, strict, json } => {
+            let output = verify_target(&path, &VerifyOptions::default())?;
+            let status = match &output {
+                VerifyOutput::SingleApk(r) => r.status,
+                VerifyOutput::SplitSet(r) => r.status,
+            };
+            if json {
+                let envelope = JsonEnvelope::new("verify", &output);
+                println!("{}", serde_json::to_string_pretty(&envelope)?);
+            } else {
+                match &output {
+                    VerifyOutput::SingleApk(r) => {
+                        println!("Verify APK:  {}", r.path);
+                        println!("  Status:    {:?}", r.status);
+                        println!("  Authority: {}", r.verifier_authority);
+                        println!("  SHA-256:   {} (file integrity only)", r.file_sha256);
+                        println!(
+                            "  Schemes:   v1={} v2={} v3={} v3.1={} v4={}",
+                            r.schemes.v1_jar_present,
+                            r.schemes.v2_block_present,
+                            r.schemes.v3_block_present,
+                            r.schemes.v31_block_present,
+                            r.schemes.v4_idsig_present
+                        );
+                        for s in &r.signers {
+                            println!(
+                                "  Signer #{}: {} (SHA-256: {})",
+                                s.signer_index,
+                                s.subject_dn.as_deref().unwrap_or("-"),
+                                s.sha256_fingerprint.as_deref().unwrap_or("-")
+                            );
+                        }
+                        for w in &r.warnings {
+                            println!("  WARNING:   {w}");
+                        }
+                        for e in &r.errors {
+                            println!("  ERROR:     {e}");
+                        }
+                    }
+                    VerifyOutput::SplitSet(s) => {
+                        println!("Verify Split Set: {}", s.directory);
+                        println!(
+                            "  Status:         {:?} ({} APKs, base={})",
+                            s.status, s.total_apks, s.has_base_apk
+                        );
+                        println!(
+                            "  Consistency:    pkg={} ver={} signer={:?}",
+                            s.package_consistent, s.version_consistent, s.signer_consistent
+                        );
+                        for issue in &s.consistency_issues {
+                            println!("  ISSUE:          {issue}");
+                        }
+                    }
+                }
+            }
+            let code = match status {
+                SignatureStatus::Verified => 0,
+                SignatureStatus::Invalid | SignatureStatus::Unsigned => 3,
+                SignatureStatus::IncompleteAnalysis => {
+                    if strict {
+                        5
+                    } else {
+                        0
+                    }
+                }
+            };
+            Ok(ExitCode::from(code))
         }
     }
 }

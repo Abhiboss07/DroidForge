@@ -197,7 +197,7 @@ fn probe_tool(
 }
 
 fn probe_apksigner() -> ToolCheck {
-    if let Some(path) = find_in_path("apksigner") {
+    if let Some(path) = find_apksigner_path() {
         let version = run_version_probe(&path, &["--version"]);
         return ToolCheck {
             name: "apksigner",
@@ -211,7 +211,23 @@ fn probe_apksigner() -> ToolCheck {
         };
     }
 
-    // Check ANDROID_HOME / ANDROID_SDK_ROOT build-tools if present
+    ToolCheck {
+        name: "apksigner",
+        category: "android-signing",
+        required_for_phase1: false,
+        available: false,
+        path: None,
+        version: None,
+        license: "Android SDK License (apksig is Apache-2.0)",
+        notes: "Official APK v1-v4 signer & verifier (Phase 4)",
+    }
+}
+
+pub fn find_apksigner_path() -> Option<PathBuf> {
+    if let Some(path) = find_in_path("apksigner") {
+        return Some(path);
+    }
+
     for env_key in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
         if let Some(sdk_root) = env::var_os(env_key) {
             let build_tools = PathBuf::from(sdk_root).join("build-tools");
@@ -224,33 +240,14 @@ fn probe_apksigner() -> ToolCheck {
                 if let Some(latest) = versions.last() {
                     let candidate = latest.join("apksigner");
                     if candidate.is_file() {
-                        let version = run_version_probe(&candidate, &["--version"]);
-                        return ToolCheck {
-                            name: "apksigner",
-                            category: "android-signing",
-                            required_for_phase1: false,
-                            available: true,
-                            path: Some(candidate.display().to_string()),
-                            version,
-                            license: "Android SDK License (apksig is Apache-2.0)",
-                            notes: "Found in Android SDK build-tools",
-                        };
+                        return Some(candidate);
                     }
                 }
             }
         }
     }
 
-    ToolCheck {
-        name: "apksigner",
-        category: "android-signing",
-        required_for_phase1: false,
-        available: false,
-        path: None,
-        version: None,
-        license: "Android SDK License (apksig is Apache-2.0)",
-        notes: "Official APK v1-v4 signer & verifier (Phase 4)",
-    }
+    None
 }
 
 fn probe_bundletool() -> ToolCheck {
