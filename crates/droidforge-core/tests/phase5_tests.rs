@@ -328,3 +328,175 @@ fn scan_directory_and_timeout_and_mock_clamav() {
         assert!(r_clam.findings.iter().any(|f| f.engine == "clamav"));
     }
 }
+
+#[test]
+fn scan_directory_handles_unreadable_file_and_truncation_honestly() {
+    let base = temp_dir("dir_resilience");
+    let dir = base.join("mixed");
+    fs::create_dir_all(&dir).unwrap();
+
+    let clean = dir.join("a_clean.apk");
+    build_zip(
+        &clean,
+        &[
+            ("AndroidManifest.xml", b"s"),
+            ("classes.dex", b"dex\n035\0"),
+        ],
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let unreadable = dir.join("b_unreadable.apk");
+        fs::write(&unreadable, b"secret").unwrap();
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let out = scan_target(
+            &dir,
+            &ScanOptions {
+                use_clamav: false,
+                ..ScanOptions::default()
+            },
+        )
+        .unwrap();
+        let _ = fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o644));
+
+        let ScanOutput::Directory(d) = out else {
+            panic!("expected Directory");
+        };
+        assert_eq!(d.files_scanned, 2);
+        // Must NEVER report NoKnownThreatsFound when a file was unreadable!
+        assert_eq!(d.verdict, Verdict::IncompleteAnalysis);
+        assert!(
+            d.reports
+                .iter()
+                .any(|r| r.verdict == Verdict::NoKnownThreatsFound)
+        );
+        assert!(
+            d.reports
+                .iter()
+                .any(|r| r.verdict == Verdict::IncompleteAnalysis)
+        );
+
+        // Now add an EICAR APK -> MaliciousMatch must be preserved despite unreadable file!
+        let eicar = dir.join("c_eicar.apk");
+        build_zip(
+            &eicar,
+            &[(
+                "classes.dex",
+                b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*",
+            )],
+        );
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+        let out2 = scan_target(
+            &dir,
+            &ScanOptions {
+                use_clamav: false,
+                ..ScanOptions::default()
+            },
+        )
+        .unwrap();
+        let _ = fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o644));
+        let ScanOutput::Directory(d2) = out2 else {
+            panic!("expected Directory");
+        };
+        assert_eq!(d2.verdict, Verdict::MaliciousMatch);
+    }
+
+    // Truncation test: max_entries = 1 on directory with >= 2 files
+    let out_trunc = scan_target(
+        &dir,
+        &ScanOptions {
+            use_clamav: false,
+            max_entries: 1,
+            ..ScanOptions::default()
+        },
+    )
+    .unwrap();
+    let ScanOutput::Directory(d_trunc) = out_trunc else {
+        panic!("expected Directory");
+    };
+    assert!(d_trunc.truncated);
+    assert_eq!(d_trunc.verdict, Verdict::IncompleteAnalysis);
+    assert_eq!(d_trunc.coverage, CoverageStatus::PartialSizeOrEntryLimit);
+}
+
+#[test]
+fn scan_7z_decompresses_entries_and_detects_eicar_and_corrupt_7z() {
+    let base = temp_dir("sevenz_scan");
+    let src = base.join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(
+        src.join("payload.txt"),
+        b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*",
+    )
+    .unwrap();
+
+    let sz_eicar = base.join("eicar.7z");
+    sevenz_rust2::compress_to_path(&src, &sz_eicar).unwrap();
+
+    let ScanOutput::SingleFile(rep) = scan_target(
+        &sz_eicar,
+        &ScanOptions {
+            use_clamav: false,
+            ..ScanOptions::default()
+        },
+    )
+    .unwrap() else {
+        panic!("expected SingleFile");
+    };
+    assert_eq!(rep.verdict, Verdict::MaliciousMatch);
+    assert!(
+        rep.findings
+            .iter()
+            .any(|f| f.id == "DroidForge_EICAR_Harmless_Test")
+    );
+
+    // Corrupt 7z -> IncompleteAnalysis (never NoKnownThreatsFound)
+    let corrupt_7z = base.join("corrupt.7z");
+    fs::write(&corrupt_7z, b"7z\xBC\xAF\x27\x1C\x00\x04corrupted").unwrap();
+    let ScanOutput::SingleFile(rep_bad) = scan_target(
+        &corrupt_7z,
+        &ScanOptions {
+            use_clamav: false,
+            ..ScanOptions::default()
+        },
+    )
+    .unwrap() else {
+        panic!("expected SingleFile");
+    };
+    assert_eq!(rep_bad.verdict, Verdict::IncompleteAnalysis);
+    assert_eq!(rep_bad.coverage, CoverageStatus::PartialCorruptContainer);
+}
+
+#[test]
+fn scan_cumulative_deadline_zero_ms_is_deterministic_incomplete() {
+    let base = temp_dir("deadline_zero");
+    let apk = base.join("clean.apk");
+    build_zip(
+        &apk,
+        &[
+            ("AndroidManifest.xml", b"s"),
+            ("classes.dex", b"dex\n035\0"),
+        ],
+    );
+
+    let ScanOutput::SingleFile(rep) = scan_target(
+        &apk,
+        &ScanOptions {
+            use_clamav: false,
+            timeout_ms: 0,
+            ..ScanOptions::default()
+        },
+    )
+    .unwrap() else {
+        panic!("expected SingleFile");
+    };
+    assert_eq!(rep.verdict, Verdict::IncompleteAnalysis);
+    assert_eq!(rep.coverage, CoverageStatus::PartialTimeout);
+
+    let json = serde_json::to_string(&JsonEnvelope::new("scan", &rep)).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(parsed["data"]["verdict"], "INCOMPLETE_ANALYSIS");
+    assert_eq!(parsed["data"]["coverage"], "PARTIAL_TIMEOUT");
+}

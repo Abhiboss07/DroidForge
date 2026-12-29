@@ -447,15 +447,23 @@ fn run() -> Result<ExitCode> {
                         println!("Disclaimer: {}", r.disclaimer);
                     }
                     ScanOutput::Directory(d) => {
-                        println!("Scan Dir:   {} ({} files)", d.directory, d.files_scanned);
+                        println!(
+                            "Scan Dir:   {} ({} files, truncated={})",
+                            d.directory, d.files_scanned, d.truncated
+                        );
                         println!("Verdict:    {:?}", d.verdict);
+                        println!("Coverage:   {:?}", d.coverage);
                         for r in &d.reports {
                             println!(
-                                "  - {}: {:?} ({} findings)",
+                                "  - {}: {:?} [{:?}] ({} findings)",
                                 r.path,
                                 r.verdict,
+                                r.coverage,
                                 r.findings.len()
                             );
+                        }
+                        for w in &d.warnings {
+                            println!("  WARNING:  {w}");
                         }
                     }
                 }

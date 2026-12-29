@@ -121,7 +121,10 @@ pub struct FileScanReport {
 pub struct DirectoryScanReport {
     pub directory: String,
     pub verdict: Verdict,
+    pub coverage: CoverageStatus,
+    pub truncated: bool,
     pub files_scanned: usize,
+    pub warnings: Vec<String>,
     pub reports: Vec<FileScanReport>,
 }
 
@@ -144,45 +147,133 @@ pub fn scan_target(path: &Path, options: &ScanOptions) -> Result<ScanOutput> {
         return Err(DroidForgeError::SymlinkRejected(path.display().to_string()));
     }
 
+    let deadline = Instant::now() + Duration::from_millis(options.timeout_ms);
     let t_compile = Instant::now();
     let (rules, loaded_sources, compile_warnings) = compile_ruleset(options)?;
     let rule_compile_ms = t_compile.elapsed().as_millis() as u64;
 
     if sym_meta.file_type().is_dir() {
+        let mut dir_warnings = compile_warnings.clone();
         let mut file_paths = Vec::new();
         for entry in fs::read_dir(path)? {
             let entry = entry?;
             let p = entry.path();
-            let m = fs::symlink_metadata(&p)?;
-            if m.file_type().is_symlink() || !m.file_type().is_file() {
-                continue;
-            }
-            file_paths.push(p);
-            if file_paths.len() >= options.max_entries {
-                break;
+            match fs::symlink_metadata(&p) {
+                Ok(m) => {
+                    if m.file_type().is_symlink() {
+                        dir_warnings.push(format!("Skipped symlink in directory: {}", p.display()));
+                        continue;
+                    }
+                    if !m.file_type().is_file() {
+                        continue;
+                    }
+                    file_paths.push(p);
+                }
+                Err(e) => {
+                    dir_warnings.push(format!("Failed stating {}: {e}", p.display()));
+                }
             }
         }
         file_paths.sort();
 
+        let truncated = file_paths.len() > options.max_entries;
+        if truncated {
+            dir_warnings.push(format!(
+                "Directory entry count ({}) exceeds max_entries ({}); scan truncated",
+                file_paths.len(),
+                options.max_entries
+            ));
+            file_paths.truncate(options.max_entries);
+        }
+
         let mut reports = Vec::with_capacity(file_paths.len());
         let mut overall_verdict = Verdict::NoKnownThreatsFound;
+        let mut dir_coverage = CoverageStatus::FullStatic;
+
         for p in &file_paths {
-            let rep = scan_single_file(
+            if Instant::now() >= deadline {
+                dir_warnings.push("Cumulative directory scan deadline expired".to_string());
+                dir_coverage = CoverageStatus::PartialTimeout;
+                overall_verdict = combine_verdicts(overall_verdict, Verdict::IncompleteAnalysis);
+                reports.push(FileScanReport {
+                    path: p.display().to_string(),
+                    size_bytes: 0,
+                    sha256: None,
+                    detected_format: DetectedFormat::Unknown,
+                    verdict: Verdict::IncompleteAnalysis,
+                    coverage: CoverageStatus::PartialTimeout,
+                    clamav_status: "skipped (timeout)".to_string(),
+                    disclaimer: "Static YARA-X and heuristic analysis only; never guarantees absence of unknown, encrypted, or runtime-packed threats.".to_string(),
+                    findings: Vec::new(),
+                    warnings: vec!["Skipped due to cumulative scan deadline".to_string()],
+                    metrics: ScanMetrics {
+                        rule_compile_ms,
+                        scan_duration_ms: 0,
+                        entries_scanned: 0,
+                        bytes_scanned: 0,
+                        rules_loaded_sources: loaded_sources,
+                    },
+                });
+                continue;
+            }
+
+            let rep = match scan_single_file(
                 p,
                 &rules,
                 loaded_sources,
                 rule_compile_ms,
                 &compile_warnings,
+                deadline,
                 options,
-            )?;
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    dir_warnings.push(format!("Unreadable or failed file {}: {e}", p.display()));
+                    dir_coverage = CoverageStatus::PartialCorruptContainer;
+                    FileScanReport {
+                        path: p.display().to_string(),
+                        size_bytes: fs::symlink_metadata(p).map(|m| m.len()).unwrap_or(0),
+                        sha256: None,
+                        detected_format: DetectedFormat::Unknown,
+                        verdict: Verdict::IncompleteAnalysis,
+                        coverage: CoverageStatus::PartialCorruptContainer,
+                        clamav_status: "skipped (unreadable)".to_string(),
+                        disclaimer: "Static YARA-X and heuristic analysis only; never guarantees absence of unknown, encrypted, or runtime-packed threats.".to_string(),
+                        findings: Vec::new(),
+                        warnings: vec![format!("Failed scanning file: {e}")],
+                        metrics: ScanMetrics {
+                            rule_compile_ms,
+                            scan_duration_ms: 0,
+                            entries_scanned: 0,
+                            bytes_scanned: 0,
+                            rules_loaded_sources: loaded_sources,
+                        },
+                    }
+                }
+            };
+            if rep.coverage != CoverageStatus::FullStatic
+                && dir_coverage == CoverageStatus::FullStatic
+            {
+                dir_coverage = rep.coverage;
+            }
             overall_verdict = combine_verdicts(overall_verdict, rep.verdict);
             reports.push(rep);
+        }
+
+        if truncated {
+            overall_verdict = combine_verdicts(overall_verdict, Verdict::IncompleteAnalysis);
+            if dir_coverage == CoverageStatus::FullStatic {
+                dir_coverage = CoverageStatus::PartialSizeOrEntryLimit;
+            }
         }
 
         return Ok(ScanOutput::Directory(DirectoryScanReport {
             directory: path.display().to_string(),
             verdict: overall_verdict,
+            coverage: dir_coverage,
+            truncated,
             files_scanned: reports.len(),
+            warnings: dir_warnings,
             reports,
         }));
     }
@@ -197,6 +288,7 @@ pub fn scan_target(path: &Path, options: &ScanOptions) -> Result<ScanOutput> {
         loaded_sources,
         rule_compile_ms,
         &compile_warnings,
+        deadline,
         options,
     )?;
     Ok(ScanOutput::SingleFile(Box::new(rep)))
@@ -350,6 +442,7 @@ fn scan_single_file(
     rules_loaded_sources: usize,
     rule_compile_ms: u64,
     compile_warnings: &[String],
+    deadline: Instant,
     options: &ScanOptions,
 ) -> Result<FileScanReport> {
     let t_scan = Instant::now();
@@ -373,8 +466,6 @@ fn scan_single_file(
     }
 
     let mut scanner = Scanner::new(rules);
-    let timeout = Duration::from_millis(options.timeout_ms);
-    scanner.set_timeout(timeout);
 
     let is_zip_container = matches!(
         id.detected_format,
@@ -408,6 +499,7 @@ fn scan_single_file(
                             &mut scanner,
                             path.display().to_string().as_str(),
                             0,
+                            deadline,
                             options,
                             &mut entries_scanned,
                             &mut bytes_scanned,
@@ -436,6 +528,18 @@ fn scan_single_file(
                 incomplete_reason = Some(CoverageStatus::PartialCorruptContainer);
             }
         }
+    } else if id.detected_format == DetectedFormat::SevenZip {
+        scan_sevenz_entries(
+            path,
+            &mut scanner,
+            deadline,
+            options,
+            &mut entries_scanned,
+            &mut bytes_scanned,
+            &mut findings,
+            &mut warnings,
+            &mut incomplete_reason,
+        );
     } else if id.size_bytes <= options.max_file_bytes {
         let mut f = File::open(path)?;
         let mut buf = Vec::with_capacity(id.size_bytes as usize);
@@ -453,6 +557,7 @@ fn scan_single_file(
                 &buf,
                 &path.display().to_string(),
                 false,
+                deadline,
                 &mut findings,
                 &mut warnings,
                 &mut incomplete_reason,
@@ -470,6 +575,7 @@ fn scan_single_file(
     let clamav_status = if options.use_clamav {
         run_optional_clamav(
             path,
+            deadline,
             options,
             &mut findings,
             &mut warnings,
@@ -569,11 +675,188 @@ fn collect_package_heuristics(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn scan_sevenz_entries(
+    path: &Path,
+    scanner: &mut Scanner<'_>,
+    deadline: Instant,
+    options: &ScanOptions,
+    entries_scanned: &mut usize,
+    bytes_scanned: &mut u64,
+    findings: &mut Vec<ScanFinding>,
+    warnings: &mut Vec<String>,
+    incomplete_reason: &mut Option<CoverageStatus>,
+) {
+    let container_label = path.display().to_string();
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) => {
+            warnings.push(format!("Failed opening 7z archive: {e}"));
+            *incomplete_reason = Some(CoverageStatus::PartialCorruptContainer);
+            return;
+        }
+    };
+    let mut reader = BufReader::new(file);
+    let archive = match sevenz_rust2::Archive::read(&mut reader, &sevenz_rust2::Password::empty()) {
+        Ok(a) => a,
+        Err(e) => {
+            warnings.push(format!("Failed reading 7z archive metadata: {e}"));
+            *incomplete_reason = Some(CoverageStatus::PartialCorruptContainer);
+            return;
+        }
+    };
+
+    if archive.files.len() > options.max_entries {
+        warnings.push(format!(
+            "7z archive '{container_label}' has {} entries (> max_entries {}); scanning capped",
+            archive.files.len(),
+            options.max_entries
+        ));
+        *incomplete_reason = Some(CoverageStatus::PartialSizeOrEntryLimit);
+    }
+
+    let file2 = match File::open(path) {
+        Ok(f) => f,
+        Err(e) => {
+            warnings.push(format!("Failed reopening 7z archive: {e}"));
+            *incomplete_reason = Some(CoverageStatus::PartialCorruptContainer);
+            return;
+        }
+    };
+    let mut reader2 = BufReader::new(file2);
+    let res =
+        sevenz_rust2::decompress_with_extract_fn(&mut reader2, Path::new("."), |entry, r, _| {
+            if Instant::now() >= deadline {
+                warnings.push("Cumulative scan deadline expired during 7z scan".to_string());
+                *incomplete_reason = Some(CoverageStatus::PartialTimeout);
+                return Ok(false);
+            }
+            if *entries_scanned >= options.max_entries
+                || *bytes_scanned >= options.max_total_scan_bytes
+            {
+                *incomplete_reason = Some(CoverageStatus::PartialSizeOrEntryLimit);
+                return Ok(false);
+            }
+            if entry.is_directory {
+                return Ok(true);
+            }
+            let unix_mode = entry.windows_attributes >> 16;
+            let is_reparse = (entry.windows_attributes & 0x0400) != 0;
+            if entry.is_anti_item
+                || (entry.has_windows_attributes
+                    && (is_reparse || (unix_mode & 0o170_000) == 0o120_000))
+            {
+                findings.push(ScanFinding {
+                    id: "DF-ARCHIVE-SYMLINK".to_string(),
+                    engine: "heuristic".to_string(),
+                    severity: FindingSeverity::High,
+                    category: "archive-security".to_string(),
+                    title: "Symlink or anti-item entry inside 7z archive".to_string(),
+                    location: format!("{container_label}!{}", entry.name),
+                    evidence: format!("7z entry '{}'", entry.name),
+                });
+                return Ok(true);
+            }
+            if entry.name.contains("..") || entry.name.starts_with('/') || entry.name.contains('\\')
+            {
+                findings.push(ScanFinding {
+                    id: "DF-ARCHIVE-TRAVERSAL".to_string(),
+                    engine: "heuristic".to_string(),
+                    severity: FindingSeverity::High,
+                    category: "archive-security".to_string(),
+                    title: "Path traversal entry inside 7z archive".to_string(),
+                    location: format!("{container_label}!{}", entry.name),
+                    evidence: format!("Suspicious path '{}'", entry.name),
+                });
+            }
+            if entry.size >= RATIO_CHECK_MIN_UNCOMPRESSED
+                && entry.compressed_size > 0
+                && (entry.size / entry.compressed_size) > options.max_compression_ratio
+            {
+                warnings.push(format!(
+                    "Skipped potential 7z bomb entry '{}' (ratio {}:1)",
+                    entry.name,
+                    entry.size / entry.compressed_size
+                ));
+                *incomplete_reason = Some(CoverageStatus::PartialSizeOrEntryLimit);
+                return Ok(true);
+            }
+            if entry.size > options.max_entry_bytes {
+                warnings.push(format!(
+                    "Skipped 7z entry '{}' ({} bytes > max_entry_bytes {})",
+                    entry.name, entry.size, options.max_entry_bytes
+                ));
+                *incomplete_reason = Some(CoverageStatus::PartialSizeOrEntryLimit);
+                return Ok(true);
+            }
+
+            let remaining = options.max_total_scan_bytes.saturating_sub(*bytes_scanned);
+            let cap = options.max_entry_bytes.min(remaining);
+            let mut buf = Vec::with_capacity(entry.size.min(cap) as usize);
+            if r.take(cap.saturating_add(1)).read_to_end(&mut buf).is_err() {
+                warnings.push(format!("Failed decompressing 7z entry '{}'", entry.name));
+                *incomplete_reason = Some(CoverageStatus::PartialCorruptContainer);
+                return Ok(true);
+            }
+            if buf.len() as u64 > cap {
+                warnings.push(format!(
+                    "7z entry '{}' exceeded stream scan cap",
+                    entry.name
+                ));
+                *incomplete_reason = Some(CoverageStatus::PartialSizeOrEntryLimit);
+                return Ok(true);
+            }
+
+            *bytes_scanned = bytes_scanned.saturating_add(buf.len() as u64);
+            *entries_scanned += 1;
+            let loc = format!("{container_label}!{}", entry.name);
+            run_yara_on_buffer(
+                scanner,
+                &buf,
+                &loc,
+                false,
+                deadline,
+                findings,
+                warnings,
+                incomplete_reason,
+            );
+            if 0 < options.max_nesting_depth
+                && (entry.name.ends_with(".apk") || entry.name.ends_with(".zip"))
+                && let Ok(mut nested) = ZipArchive::new(Cursor::new(buf))
+            {
+                scan_zip_entries(
+                    &mut nested,
+                    scanner,
+                    &loc,
+                    1,
+                    deadline,
+                    options,
+                    entries_scanned,
+                    bytes_scanned,
+                    findings,
+                    warnings,
+                    incomplete_reason,
+                );
+            }
+            Ok(true)
+        });
+
+    if let Err(e) = res
+        && *incomplete_reason != Some(CoverageStatus::PartialTimeout)
+    {
+        warnings.push(format!("7z streaming scan incomplete: {e}"));
+        if incomplete_reason.is_none() {
+            *incomplete_reason = Some(CoverageStatus::PartialCorruptContainer);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn scan_zip_entries<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     scanner: &mut Scanner<'_>,
     container_label: &str,
     depth: usize,
+    deadline: Instant,
     options: &ScanOptions,
     entries_scanned: &mut usize,
     bytes_scanned: &mut u64,
@@ -592,6 +875,11 @@ fn scan_zip_entries<R: Read + Seek>(
 
     let limit = total.min(options.max_entries);
     for idx in 0..limit {
+        if Instant::now() >= deadline {
+            warnings.push("Cumulative scan deadline expired".to_string());
+            *incomplete_reason = Some(CoverageStatus::PartialTimeout);
+            break;
+        }
         if *bytes_scanned >= options.max_total_scan_bytes {
             warnings.push(format!(
                 "Reached max_total_scan_bytes ({} bytes); stopping archive scan",
@@ -690,6 +978,7 @@ fn scan_zip_entries<R: Read + Seek>(
             &buf,
             &loc,
             is_expected_native_lib,
+            deadline,
             findings,
             warnings,
             incomplete_reason,
@@ -705,6 +994,7 @@ fn scan_zip_entries<R: Read + Seek>(
                 scanner,
                 &loc,
                 depth + 1,
+                deadline,
                 options,
                 entries_scanned,
                 bytes_scanned,
@@ -716,16 +1006,46 @@ fn scan_zip_entries<R: Read + Seek>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_yara_on_buffer(
     scanner: &mut Scanner<'_>,
     buf: &[u8],
+    location: &str,
+    is_expected_native_lib: bool,
+    deadline: Instant,
+    findings: &mut Vec<ScanFinding>,
+    warnings: &mut Vec<String>,
+    incomplete_reason: &mut Option<CoverageStatus>,
+) {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        warnings.push(format!(
+            "Cumulative scan deadline expired before scanning '{location}'"
+        ));
+        *incomplete_reason = Some(CoverageStatus::PartialTimeout);
+        return;
+    }
+    scanner.set_timeout(remaining);
+    let scan_res = scanner.scan(buf);
+    handle_yara_scan_result(
+        scan_res,
+        location,
+        is_expected_native_lib,
+        findings,
+        warnings,
+        incomplete_reason,
+    );
+}
+
+fn handle_yara_scan_result(
+    scan_res: std::result::Result<yara_x::ScanResults<'_, '_>, ScanError>,
     location: &str,
     is_expected_native_lib: bool,
     findings: &mut Vec<ScanFinding>,
     warnings: &mut Vec<String>,
     incomplete_reason: &mut Option<CoverageStatus>,
 ) {
-    match scanner.scan(buf) {
+    match scan_res {
         Ok(results) => {
             for rule in results.matching_rules() {
                 let id = rule.identifier().to_string();
@@ -784,6 +1104,7 @@ fn run_yara_on_buffer(
 
 fn run_optional_clamav(
     path: &Path,
+    deadline: Instant,
     options: &ScanOptions,
     findings: &mut Vec<ScanFinding>,
     warnings: &mut Vec<String>,
@@ -809,6 +1130,13 @@ fn run_optional_clamav(
         return "not_installed".to_string();
     };
 
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        warnings.push("Cumulative scan deadline expired before ClamAV scan".to_string());
+        *incomplete_reason = Some(CoverageStatus::PartialTimeout);
+        return "timeout".to_string();
+    }
+
     let mut cmd = Command::new(&bin);
     cmd.args(["--no-summary", "--infected", "--"]).arg(path);
     let TimedCommandOutput {
@@ -816,7 +1144,7 @@ fn run_optional_clamav(
         stdout,
         stderr,
         timed_out,
-    } = match run_command_with_timeout(cmd, Duration::from_millis(options.timeout_ms)) {
+    } = match run_command_with_timeout(cmd, remaining) {
         Ok(o) => o,
         Err(e) => {
             warnings.push(format!("ClamAV execution failed: {e}"));
@@ -887,4 +1215,45 @@ fn aggregate_verdict(findings: &[ScanFinding], has_incomplete: bool) -> Verdict 
 
 fn combine_verdicts(a: Verdict, b: Verdict) -> Verdict {
     a.max(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn yara_timeout_error_maps_to_partial_timeout_and_incomplete_verdict() {
+        let mut findings = Vec::new();
+        let mut warnings = Vec::new();
+        let mut incomplete = None;
+        handle_yara_scan_result(
+            Err(ScanError::Timeout),
+            "test.apk!classes.dex",
+            false,
+            &mut findings,
+            &mut warnings,
+            &mut incomplete,
+        );
+        assert_eq!(incomplete, Some(CoverageStatus::PartialTimeout));
+        assert!(warnings.iter().any(|w| w.contains("timed out")));
+        assert_eq!(
+            aggregate_verdict(&findings, incomplete.is_some()),
+            Verdict::IncompleteAnalysis
+        );
+
+        // If a malicious match was already found before timeout, MaliciousMatch is preserved!
+        findings.push(ScanFinding {
+            id: "DF-YARA-001".to_string(),
+            engine: "yara-x".to_string(),
+            severity: FindingSeverity::High,
+            category: "yara-malicious".to_string(),
+            title: "Test".to_string(),
+            location: "test.apk!a".to_string(),
+            evidence: "match".to_string(),
+        });
+        assert_eq!(
+            aggregate_verdict(&findings, incomplete.is_some()),
+            Verdict::MaliciousMatch
+        );
+    }
 }
