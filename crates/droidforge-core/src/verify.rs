@@ -672,14 +672,14 @@ fn run_apksigner_verify(
     }
 }
 
-struct TimedCommandOutput {
-    status: Option<std::process::ExitStatus>,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-    timed_out: bool,
+pub(crate) struct TimedCommandOutput {
+    pub status: Option<std::process::ExitStatus>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub timed_out: bool,
 }
 
-fn run_command_with_timeout(
+pub(crate) fn run_command_with_timeout(
     mut cmd: Command,
     timeout: Duration,
 ) -> std::io::Result<TimedCommandOutput> {

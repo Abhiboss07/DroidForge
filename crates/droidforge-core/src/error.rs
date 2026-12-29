@@ -22,6 +22,9 @@ pub enum DroidForgeError {
 
     #[error("archive error: {0}")]
     Archive(String),
+
+    #[error("YARA-X rule compilation error: {0}")]
+    RuleCompile(String),
 }
 
 pub type Result<T> = std::result::Result<T, DroidForgeError>;

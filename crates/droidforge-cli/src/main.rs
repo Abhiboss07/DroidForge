@@ -6,6 +6,7 @@ use droidforge_core::error::DroidForgeError;
 use droidforge_core::identify::{IdentifyOptions, identify_file};
 use droidforge_core::inspect::{InspectionDetails, inspect_package};
 use droidforge_core::report::JsonEnvelope;
+use droidforge_core::scanner::{ScanOptions, ScanOutput, Verdict, scan_target};
 use droidforge_core::verify::{SignatureStatus, VerifyOptions, VerifyOutput, verify_target};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -84,6 +85,26 @@ enum Commands {
         /// Output machine-readable JSON to stdout
         #[arg(long)]
         json: bool,
+    },
+    /// Scan an APK, archive, binary, or directory with YARA-X and heuristics
+    Scan {
+        /// Path to the file or directory to scan
+        path: PathBuf,
+        /// Optional custom YARA rules directory
+        #[arg(long)]
+        yara: Option<PathBuf>,
+        /// Disable optional ClamAV out-of-process scan
+        #[arg(long)]
+        no_clamav: bool,
+        /// Exit with code 5 if analysis is incomplete
+        #[arg(long)]
+        strict: bool,
+        /// Output machine-readable JSON to stdout
+        #[arg(long)]
+        json: bool,
+        /// Write JSON report to a file in addition to stdout
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
 }
 
@@ -371,6 +392,85 @@ fn run() -> Result<ExitCode> {
                         0
                     }
                 }
+            };
+            Ok(ExitCode::from(code))
+        }
+        Commands::Scan {
+            path,
+            yara,
+            no_clamav,
+            strict,
+            json,
+            out,
+        } => {
+            let opts = ScanOptions {
+                custom_yara_dir: yara,
+                use_clamav: !no_clamav,
+                ..ScanOptions::default()
+            };
+            let output = scan_target(&path, &opts)?;
+            let verdict = match &output {
+                ScanOutput::SingleFile(r) => r.verdict,
+                ScanOutput::Directory(d) => d.verdict,
+            };
+
+            let envelope = JsonEnvelope::new("scan", &output);
+            let json_str = serde_json::to_string_pretty(&envelope)?;
+            if let Some(out_path) = out {
+                std::fs::write(out_path, &json_str)?;
+            }
+
+            if json {
+                println!("{json_str}");
+            } else {
+                match &output {
+                    ScanOutput::SingleFile(r) => {
+                        println!("Scan:       {} ({:?})", r.path, r.detected_format);
+                        println!("Verdict:    {:?}", r.verdict);
+                        println!("Coverage:   {:?} (ClamAV: {})", r.coverage, r.clamav_status);
+                        println!(
+                            "Metrics:    compile={}ms, scan={}ms, entries={}, bytes={}",
+                            r.metrics.rule_compile_ms,
+                            r.metrics.scan_duration_ms,
+                            r.metrics.entries_scanned,
+                            r.metrics.bytes_scanned
+                        );
+                        for f in &r.findings {
+                            println!(
+                                "  [{:?}] {} ({}): {} @ {}",
+                                f.severity, f.id, f.engine, f.title, f.location
+                            );
+                        }
+                        for w in &r.warnings {
+                            println!("  WARNING:  {w}");
+                        }
+                        println!("Disclaimer: {}", r.disclaimer);
+                    }
+                    ScanOutput::Directory(d) => {
+                        println!("Scan Dir:   {} ({} files)", d.directory, d.files_scanned);
+                        println!("Verdict:    {:?}", d.verdict);
+                        for r in &d.reports {
+                            println!(
+                                "  - {}: {:?} ({} findings)",
+                                r.path,
+                                r.verdict,
+                                r.findings.len()
+                            );
+                        }
+                    }
+                }
+            }
+
+            let code = match verdict {
+                Verdict::MaliciousMatch | Verdict::Suspicious => 2,
+                Verdict::IncompleteAnalysis => {
+                    if strict {
+                        5
+                    } else {
+                        0
+                    }
+                }
+                Verdict::PotentiallyUnwanted | Verdict::NoKnownThreatsFound => 0,
             };
             Ok(ExitCode::from(code))
         }

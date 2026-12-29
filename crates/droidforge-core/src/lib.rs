@@ -5,4 +5,5 @@ pub mod error;
 pub mod identify;
 pub mod inspect;
 pub mod report;
+pub mod scanner;
 pub mod verify;

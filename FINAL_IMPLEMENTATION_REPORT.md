@@ -32,7 +32,9 @@
 - [PHASE4_SIGNATURE_VERIFICATION_REPORT.md](file:///home/abhiboss/Projects/Apks/PHASE4_SIGNATURE_VERIFICATION_REPORT.md)
 - [PHASE4_INDEPENDENT_SECURITY_AUDIT.md](file:///home/abhiboss/Projects/Apks/PHASE4_INDEPENDENT_SECURITY_AUDIT.md)
 - [PHASE4_1_REMEDIATION_REPORT.md](file:///home/abhiboss/Projects/Apks/PHASE4_1_REMEDIATION_REPORT.md)
+- [PHASE5_MALWARE_SCANNING_REPORT.md](file:///home/abhiboss/Projects/Apks/PHASE5_MALWARE_SCANNING_REPORT.md)
 - [research/ANDROID_INSTALLATION_AND_UNIVERSAL_APK_RESEARCH.md](file:///home/abhiboss/Projects/Apks/research/ANDROID_INSTALLATION_AND_UNIVERSAL_APK_RESEARCH.md)
+- [research/YARA_X_RULES_AND_DETECTION_POLICY.md](file:///home/abhiboss/Projects/Apks/research/YARA_X_RULES_AND_DETECTION_POLICY.md)
 
 ---
 
@@ -40,4 +42,7 @@
 - **Implemented & Tested:** `droidforge verify <PATH> [--strict] [--json]` supporting single APKs and split-APK directories (`verify.rs`, `phase4_tests.rs`).
 - **Phase 4.1 Hardening:** Resolved `P4-SEC-01` through `P4-SEC-04` (APK Sig Block header/footer size check, overflow-safe pair loop, `--v4-signature-file` + bounded subprocess timeout, resilient split-set error reporting; 23/23 tests passing).
 - **Tomb Raider 13-APK Verification:** **`NOT VERIFIED`** — original `.apks` and extracted `output/Tomb-Raider-APKS/` were deleted by the user prior to Phase 4, and `apksigner` is absent on this host.
+
+## 4. Phase 5 Addendum (Malware Scanning — YARA-X)
+- **Implemented & Tested:** `droidforge scan <PATH> [--yara DIR] [--no-clamav] [--strict] [--json] [--out FILE]` using `yara-x 1.25.0` (`BSD-3-Clause`), bundled `rules/baseline_android.yar` (`Apache-2.0`), `$XDG_DATA_HOME/droidforge/rules/`, optional ClamAV adapter, and 5-state honest verdicts (`29/29` tests passing).
 - **GitHub Push:** Held locally on `main` (no push without explicit approval).
