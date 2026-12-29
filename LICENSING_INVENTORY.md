@@ -12,7 +12,8 @@
 | `clap` | CLI argument parsing | `MIT OR Apache-2.0` | Static (Rust) | Compatible |
 | `serde` / `serde_json` | JSON serialization | `MIT OR Apache-2.0` | Static (Rust) | Compatible |
 | `infer` | Magic-byte file detection | `MIT` | Static (Rust) | Compatible |
-| `zip` (`default-features = false`) | ZIP central-directory header reading (no decompression) | `MIT` | Static (Rust) | Compatible |
+| `zip` (`deflate`) | ZIP central-directory reading & DEFLATE decompression | `MIT` | Static (Rust) | Compatible |
+| `sevenz-rust2` | Pure-Rust 7z archive decompression | `Apache-2.0` | Static (Rust) | Compatible |
 | `goblin` | PE/ELF/Mach-O header identification | `MIT` | Static (Rust) | Compatible |
 | `sha2` | Streaming SHA-256 hashing | `MIT OR Apache-2.0` | Static (Rust) | Compatible |
 | `hex` | Hex encoding | `MIT OR Apache-2.0` | Static (Rust) | Compatible |

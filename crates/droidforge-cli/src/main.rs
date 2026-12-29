@@ -1,6 +1,8 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use droidforge_core::archive::{ExtractOptions, extract_archive};
 use droidforge_core::doctor::run_doctor;
+use droidforge_core::error::DroidForgeError;
 use droidforge_core::identify::{IdentifyOptions, identify_file};
 use droidforge_core::report::JsonEnvelope;
 use std::path::PathBuf;
@@ -10,7 +12,7 @@ use std::process::ExitCode;
 #[command(
     name = "droidforge",
     version,
-    about = "DroidForge — Security-first Android package diagnostics and identification (Phase 1)"
+    about = "DroidForge — Security-first Android package diagnostics, identification, and safe extraction"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -36,14 +38,40 @@ enum Commands {
         #[arg(long)]
         no_hash: bool,
     },
+    /// Safely extract a supported archive (ZIP, 7Z, APK, APKS, XAPK, AAB, JAR)
+    Extract {
+        /// Path to the archive file to extract
+        file: PathBuf,
+        /// Target output directory
+        #[arg(long)]
+        out: PathBuf,
+        /// Maximum total decompressed bytes allowed (default: 2 GiB)
+        #[arg(long)]
+        max_bytes: Option<u64>,
+        /// Maximum number of entries allowed (default: 50000)
+        #[arg(long)]
+        max_files: Option<usize>,
+        /// Validate paths and limits without writing files to disk
+        #[arg(long)]
+        dry_run: bool,
+        /// Output machine-readable JSON to stdout
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
         Err(err) => {
+            let code = match err.downcast_ref::<DroidForgeError>() {
+                Some(DroidForgeError::SecurityViolation(_))
+                | Some(DroidForgeError::SymlinkRejected(_)) => 2,
+                Some(DroidForgeError::UnsupportedArchiveFormat(_)) => 4,
+                _ => 1,
+            };
             eprintln!("error: {err:#}");
-            ExitCode::from(1)
+            ExitCode::from(code)
         }
     }
 }
@@ -116,6 +144,46 @@ fn run() -> Result<ExitCode> {
                     "Feasibility: {:?} — {}",
                     report.conversion_feasibility, report.feasibility_reason
                 );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Extract {
+            file,
+            out,
+            max_bytes,
+            max_files,
+            dry_run,
+            json,
+        } => {
+            let mut opts = ExtractOptions {
+                dry_run,
+                ..ExtractOptions::default()
+            };
+            if let Some(mb) = max_bytes {
+                opts.max_total_bytes = mb;
+            }
+            if let Some(mf) = max_files {
+                opts.max_files = mf;
+            }
+            let report = extract_archive(&file, &out, &opts)?;
+            if json {
+                let envelope = JsonEnvelope::new("extract", &report);
+                println!("{}", serde_json::to_string_pretty(&envelope)?);
+            } else {
+                println!(
+                    "{} {} ({:?})",
+                    if report.dry_run {
+                        "Validated (dry-run):"
+                    } else {
+                        "Extracted:"
+                    },
+                    report.input_path,
+                    report.detected_format
+                );
+                println!("  Output Dir: {}", report.output_dir);
+                println!("  Files:      {}", report.files_extracted);
+                println!("  Dirs:       {}", report.dirs_created);
+                println!("  Bytes:      {}", report.bytes_written);
             }
             Ok(ExitCode::SUCCESS)
         }

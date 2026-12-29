@@ -397,7 +397,7 @@ fn feasibility_for(format: DetectedFormat) -> (ConversionFeasibility, String) {
     }
 }
 
-enum ZipEocdCheck {
+pub(crate) enum ZipEocdCheck {
     NotZip,
     WithinLimits,
     LimitExceeded {
@@ -407,7 +407,7 @@ enum ZipEocdCheck {
     MalformedZip64,
 }
 
-fn inspect_zip_eocd_limits(file: &mut File, file_size: u64) -> ZipEocdCheck {
+pub(crate) fn inspect_zip_eocd_limits(file: &mut File, file_size: u64) -> ZipEocdCheck {
     if file_size < ZIP_EOCD_MIN_BYTES as u64 {
         return ZipEocdCheck::NotZip;
     }

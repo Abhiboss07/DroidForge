@@ -13,6 +13,15 @@ pub enum DroidForgeError {
 
     #[error("target path does not exist: {0}")]
     NotFound(String),
+
+    #[error("security violation: {0}")]
+    SecurityViolation(String),
+
+    #[error("unsupported archive format for extraction: {0}")]
+    UnsupportedArchiveFormat(String),
+
+    #[error("archive error: {0}")]
+    Archive(String),
 }
 
 pub type Result<T> = std::result::Result<T, DroidForgeError>;
