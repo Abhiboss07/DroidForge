@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 620" width="980" height="620" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0d1117"/>
+      <stop offset="100%" stop-color="#161b22"/>
+    </linearGradient>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#58a6ff"/>
+    </marker>
+    <marker id="arrow-guard" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#3fb950"/>
+    </marker>
+  </defs>
+
+  <!-- Background -->
+  <rect width="980" height="620" rx="14" fill="url(#bg)" stroke="#30363d" stroke-width="1.5"/>
+
+  <!-- Title -->
+  <text x="490" y="38" text-anchor="middle" fill="#f0f6fc" font-size="20" font-weight="700">DroidForge v0.1 — Security-First CLI Architecture</text>
+  <text x="490" y="58" text-anchor="middle" fill="#8b949e" font-size="12">Rust Workspace: droidforge-cli (CLI Surface) + droidforge-core (Portable Analysis Engine)</text>
+
+  <!-- Layer 1: User / CLI -->
+  <rect x="330" y="78" width="320" height="46" rx="8" fill="#1f2937" stroke="#58a6ff" stroke-width="1.5"/>
+  <text x="490" y="106" text-anchor="middle" fill="#f0f6fc" font-size="14" font-weight="600">User / CI Pipeline (droidforge-cli)</text>
+
+  <line x1="490" y1="124" x2="490" y2="152" stroke="#58a6ff" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <!-- Layer 2: Command Layer -->
+  <rect x="70" y="156" width="840" height="58" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.5"/>
+  <text x="90" y="177" fill="#8b949e" font-size="11" font-weight="600" letter-spacing="0.8">COMMAND LAYER (CLAP v4)</text>
+  <g font-family="'DejaVu Sans Mono', monospace" font-size="12" font-weight="600">
+    <rect x="90" y="185" width="120" height="22" rx="5" fill="#21262d" stroke="#388bfd"/><text x="150" y="200" text-anchor="middle" fill="#79c0ff">doctor</text>
+    <rect x="226" y="185" width="120" height="22" rx="5" fill="#21262d" stroke="#388bfd"/><text x="286" y="200" text-anchor="middle" fill="#79c0ff">identify</text>
+    <rect x="362" y="185" width="120" height="22" rx="5" fill="#21262d" stroke="#388bfd"/><text x="422" y="200" text-anchor="middle" fill="#79c0ff">extract</text>
+    <rect x="498" y="185" width="120" height="22" rx="5" fill="#21262d" stroke="#388bfd"/><text x="558" y="200" text-anchor="middle" fill="#79c0ff">inspect</text>
+    <rect x="634" y="185" width="120" height="22" rx="5" fill="#21262d" stroke="#388bfd"/><text x="694" y="200" text-anchor="middle" fill="#79c0ff">verify</text>
+    <rect x="770" y="185" width="120" height="22" rx="5" fill="#21262d" stroke="#388bfd"/><text x="830" y="200" text-anchor="middle" fill="#79c0ff">scan</text>
+  </g>
+
+  <line x1="490" y1="214" x2="490" y2="242" stroke="#58a6ff" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <!-- Layer 3: Core Processing Modules -->
+  <rect x="70" y="246" width="840" height="144" rx="10" fill="#161b22" stroke="#388bfd" stroke-width="1.5"/>
+  <text x="90" y="268" fill="#79c0ff" font-size="11" font-weight="600" letter-spacing="0.8">CORE PROCESSING MODULES (droidforge-core — Pure Rust, Apache-2.0)</text>
+
+  <!-- 5 Core Boxes -->
+  <rect x="90" y="282" width="148" height="92" rx="8" fill="#0d1117" stroke="#30363d"/>
+  <text x="164" y="304" text-anchor="middle" fill="#f0f6fc" font-size="13" font-weight="600">Identification</text>
+  <text x="164" y="324" text-anchor="middle" fill="#8b949e" font-size="11">Magic bytes (infer)</text>
+  <text x="164" y="340" text-anchor="middle" fill="#8b949e" font-size="11">PE/ELF headers (goblin)</text>
+  <text x="164" y="356" text-anchor="middle" fill="#8b949e" font-size="11">DEX+ZIP polyglots</text>
+
+  <rect x="253" y="282" width="148" height="92" rx="8" fill="#0d1117" stroke="#30363d"/>
+  <text x="327" y="304" text-anchor="middle" fill="#f0f6fc" font-size="13" font-weight="600">Safe Extraction</text>
+  <text x="327" y="324" text-anchor="middle" fill="#8b949e" font-size="11">ZIP / APK / APKS / 7Z</text>
+  <text x="327" y="340" text-anchor="middle" fill="#8b949e" font-size="11">statvfs disk preflight</text>
+  <text x="327" y="356" text-anchor="middle" fill="#8b949e" font-size="11">Atomic temp + rename</text>
+
+  <rect x="416" y="282" width="148" height="92" rx="8" fill="#0d1117" stroke="#30363d"/>
+  <text x="490" y="304" text-anchor="middle" fill="#f0f6fc" font-size="13" font-weight="600">AXML Inspection</text>
+  <text x="490" y="324" text-anchor="middle" fill="#8b949e" font-size="11">Binary manifest parser</text>
+  <text x="490" y="340" text-anchor="middle" fill="#8b949e" font-size="11">DEX &amp; .so ABI audit</text>
+  <text x="490" y="356" text-anchor="middle" fill="#8b949e" font-size="11">BadPack &amp; splits</text>
+
+  <rect x="579" y="282" width="148" height="92" rx="8" fill="#0d1117" stroke="#30363d"/>
+  <text x="653" y="304" text-anchor="middle" fill="#f0f6fc" font-size="13" font-weight="600">Verification</text>
+  <text x="653" y="324" text-anchor="middle" fill="#8b949e" font-size="11">APK Sig Block v2/v3/v3.1</text>
+  <text x="653" y="340" text-anchor="middle" fill="#8b949e" font-size="11">v1 / v4 .idsig pre-check</text>
+  <text x="653" y="356" text-anchor="middle" fill="#8b949e" font-size="11">apksigner adapter</text>
+
+  <rect x="742" y="282" width="148" height="92" rx="8" fill="#0d1117" stroke="#30363d"/>
+  <text x="816" y="304" text-anchor="middle" fill="#f0f6fc" font-size="13" font-weight="600">YARA-X Scanner</text>
+  <text x="816" y="324" text-anchor="middle" fill="#8b949e" font-size="11">yara-x 1.25 (BSD-3)</text>
+  <text x="816" y="340" text-anchor="middle" fill="#8b949e" font-size="11">In-memory ZIP &amp; 7Z</text>
+  <text x="816" y="356" text-anchor="middle" fill="#8b949e" font-size="11">Optional ClamAV CLI</text>
+
+  <!-- Layer 4: Security Safeguards Bar -->
+  <line x1="490" y1="390" x2="490" y2="416" stroke="#3fb950" stroke-width="2" marker-end="url(#arrow-guard)"/>
+  <rect x="70" y="420" width="840" height="72" rx="10" fill="#0f1f14" stroke="#2ea043" stroke-width="1.5"/>
+  <text x="90" y="442" fill="#3fb950" font-size="11" font-weight="700" letter-spacing="0.8">SECURITY SAFEGUARDS &amp; HARDENING INVARIANTS</text>
+  <g font-size="11.5" fill="#c9d1d9">
+    <text x="90" y="464">• Bounded Streaming (Read::take caps)</text>
+    <text x="345" y="464">• Zip Slip &amp; Case-Collision Rejection</text>
+    <text x="615" y="464">• Symlink &amp; O_NOFOLLOW Guards</text>
+    <text x="90" y="482">• EOCD/ZIP64 &amp; Sig-Block Bounds</text>
+    <text x="345" y="482">• Cumulative Wall-Clock Deadlines</text>
+    <text x="615" y="482">• Honest 5-State Verdict Model</text>
+  </g>
+
+  <!-- Layer 5: Structured Output -->
+  <line x1="490" y1="492" x2="490" y2="518" stroke="#58a6ff" stroke-width="2" marker-end="url(#arrow)"/>
+  <rect x="140" y="522" width="700" height="66" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.5"/>
+  <text x="490" y="544" text-anchor="middle" fill="#8b949e" font-size="11" font-weight="600" letter-spacing="0.8">STRUCTURED RESULTS &amp; DETERMINISTIC EXIT CODES</text>
+  <text x="315" y="568" text-anchor="middle" fill="#f0f6fc" font-size="13" font-weight="600">Human Terminal Report (stdout / stderr)</text>
+  <line x1="490" y1="552" x2="490" y2="578" stroke="#30363d" stroke-width="1.5"/>
+  <text x="665" y="568" text-anchor="middle" fill="#79c0ff" font-size="13" font-weight="600">Versioned JSON Envelope (--json stdout)</text>
+</svg>
