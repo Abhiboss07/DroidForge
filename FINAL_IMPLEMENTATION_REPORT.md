@@ -30,11 +30,14 @@
 - [TOMB_RAIDER_APK_VALIDATION_REPORT.md](file:///home/abhiboss/Projects/Apks/TOMB_RAIDER_APK_VALIDATION_REPORT.md)
 - [FINAL_IMPLEMENTATION_REPORT.md](file:///home/abhiboss/Projects/Apks/FINAL_IMPLEMENTATION_REPORT.md)
 - [PHASE4_SIGNATURE_VERIFICATION_REPORT.md](file:///home/abhiboss/Projects/Apks/PHASE4_SIGNATURE_VERIFICATION_REPORT.md)
+- [PHASE4_INDEPENDENT_SECURITY_AUDIT.md](file:///home/abhiboss/Projects/Apks/PHASE4_INDEPENDENT_SECURITY_AUDIT.md)
+- [PHASE4_1_REMEDIATION_REPORT.md](file:///home/abhiboss/Projects/Apks/PHASE4_1_REMEDIATION_REPORT.md)
 - [research/ANDROID_INSTALLATION_AND_UNIVERSAL_APK_RESEARCH.md](file:///home/abhiboss/Projects/Apks/research/ANDROID_INSTALLATION_AND_UNIVERSAL_APK_RESEARCH.md)
 
 ---
 
-## 3. Phase 4 Addendum (Signature & Integrity Verification)
+## 3. Phase 4 & 4.1 Addendum (Signature & Integrity Verification)
 - **Implemented & Tested:** `droidforge verify <PATH> [--strict] [--json]` supporting single APKs and split-APK directories (`verify.rs`, `phase4_tests.rs`).
+- **Phase 4.1 Hardening:** Resolved `P4-SEC-01` through `P4-SEC-04` (APK Sig Block header/footer size check, overflow-safe pair loop, `--v4-signature-file` + bounded subprocess timeout, resilient split-set error reporting; 23/23 tests passing).
 - **Tomb Raider 13-APK Verification:** **`NOT VERIFIED`** — original `.apks` and extracted `output/Tomb-Raider-APKS/` were deleted by the user prior to Phase 4, and `apksigner` is absent on this host.
 - **GitHub Push:** Held locally on `main` (no push without explicit approval).

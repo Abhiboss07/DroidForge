@@ -137,6 +137,7 @@ fn verify_unsigned_and_missing_apksigner_incomplete() {
 
     let no_tool = VerifyOptions {
         apksigner_override: Some(None),
+        ..VerifyOptions::default()
     };
     let r_unsigned = verify_single_apk(&unsigned, &no_tool).unwrap();
     assert_eq!(r_unsigned.status, SignatureStatus::Unsigned);
@@ -221,6 +222,7 @@ exit 0"#,
         &apk,
         &VerifyOptions {
             apksigner_override: Some(Some(mock_ok)),
+            ..VerifyOptions::default()
         },
     )
     .unwrap();
@@ -244,6 +246,7 @@ exit 1"#,
         &apk,
         &VerifyOptions {
             apksigner_override: Some(Some(mock_bad)),
+            ..VerifyOptions::default()
         },
     )
     .unwrap();
@@ -255,6 +258,7 @@ exit 1"#,
         &apk,
         &VerifyOptions {
             apksigner_override: Some(Some(mock_garbled)),
+            ..VerifyOptions::default()
         },
     )
     .unwrap();
@@ -285,6 +289,7 @@ exit 0"#,
     );
     let opts = VerifyOptions {
         apksigner_override: Some(Some(mock_split)),
+        ..VerifyOptions::default()
     };
 
     // 1. Consistent split set
@@ -341,4 +346,148 @@ exit 0"#,
     };
     assert_eq!(s_nb.status, SignatureStatus::Invalid);
     assert!(!s_nb.has_base_apk);
+
+    // 5. Split directory with one corrupted .apk continues checking remaining APKs (P4-SEC-04)
+    let partial_bad = base.join("partial_bad");
+    fs::create_dir_all(&partial_bad).unwrap();
+    build_apk(&partial_bad.join("base.apk"), "com.example.game", 5, true);
+    fs::write(partial_bad.join("split_corrupt.apk"), b"not a zip").unwrap();
+    let VerifyOutput::SplitSet(s_pb) = verify_target(&partial_bad, &opts).unwrap() else {
+        panic!("expected SplitSet");
+    };
+    assert_eq!(s_pb.status, SignatureStatus::Invalid);
+    assert_eq!(s_pb.total_apks, 2);
+    assert!(
+        s_pb.consistency_issues
+            .iter()
+            .any(|i| i.starts_with("FILE_VERIFY_ERROR"))
+    );
+    let env_pb = JsonEnvelope::new("verify", &s_pb);
+    let parsed_pb: serde_json::Value =
+        serde_json::from_str(&serde_json::to_string(&env_pb).unwrap()).unwrap();
+    assert_eq!(parsed_pb["data"]["status"], "INVALID");
+}
+
+#[cfg(unix)]
+#[test]
+fn verify_malformed_apk_sig_block_v4_idsig_and_timeout() {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let base = temp_dir("sig_block_and_timeout");
+    let raw_apk = base.join("plain.apk");
+    build_apk(&raw_apk, "com.example.sigblock", 1, false);
+
+    // Helper: inject an APK Signing Block right before the Central Directory
+    let inject_sig_block = |out_name: &str, lead_size: u64, trail_size: u64, pairs: &[u8]| {
+        let bytes = fs::read(&raw_apk).unwrap();
+        let eocd_off = bytes.len() - 22;
+        let cd_off =
+            u32::from_le_bytes(bytes[eocd_off + 16..eocd_off + 20].try_into().unwrap()) as usize;
+
+        let mut block = Vec::new();
+        block.extend_from_slice(&lead_size.to_le_bytes());
+        block.extend_from_slice(pairs);
+        block.extend_from_slice(&trail_size.to_le_bytes());
+        block.extend_from_slice(b"APK Sig Block 42");
+
+        let mut new_bytes = Vec::new();
+        new_bytes.extend_from_slice(&bytes[..cd_off]);
+        new_bytes.extend_from_slice(&block);
+        new_bytes.extend_from_slice(&bytes[cd_off..]);
+
+        // Update CD offset in EOCD
+        let new_cd_off = (cd_off + block.len()) as u32;
+        let new_eocd_off = new_bytes.len() - 22;
+        new_bytes[new_eocd_off + 16..new_eocd_off + 20].copy_from_slice(&new_cd_off.to_le_bytes());
+
+        let p = base.join(out_name);
+        fs::write(&p, new_bytes).unwrap();
+        p
+    };
+
+    // 1. P4-SEC-01: Leading size != trailing size -> MALFORMED_APK_SIG_BLOCK
+    let mut pair = Vec::new();
+    pair.extend_from_slice(&8u64.to_le_bytes());
+    pair.extend_from_slice(&0x7109_871au32.to_le_bytes());
+    pair.extend_from_slice(&[1, 2, 3, 4]);
+    let exact_size = (pair.len() + 24) as u64;
+    let mismatch_apk = inject_sig_block("mismatch.apk", exact_size + 8, exact_size, &pair);
+    let r_mm = verify_single_apk(
+        &mismatch_apk,
+        &VerifyOptions {
+            apksigner_override: Some(None),
+            ..VerifyOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        r_mm.warnings
+            .iter()
+            .any(|w| w.contains("MALFORMED_APK_SIG_BLOCK"))
+    );
+    assert!(!r_mm.schemes.v2_block_present);
+
+    // 2. P4-SEC-02: Pair length integer overflow (u64::MAX) -> MALFORMED_APK_SIG_BLOCK_PAIR
+    let mut bad_pair = Vec::new();
+    bad_pair.extend_from_slice(&u64::MAX.to_le_bytes());
+    bad_pair.extend_from_slice(&0x7109_871au32.to_le_bytes());
+    let bad_pair_size = (bad_pair.len() + 24) as u64;
+    let overflow_apk = inject_sig_block("overflow.apk", bad_pair_size, bad_pair_size, &bad_pair);
+    let r_ov = verify_single_apk(
+        &overflow_apk,
+        &VerifyOptions {
+            apksigner_override: Some(None),
+            ..VerifyOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        r_ov.warnings
+            .iter()
+            .any(|w| w.contains("MALFORMED_APK_SIG_BLOCK_PAIR"))
+    );
+
+    // 3. P4-SEC-03: v4 .idsig sidecar passed via --v4-signature-file
+    let v4_apk = inject_sig_block("v4.apk", exact_size, exact_size, &pair);
+    let idsig = PathBuf::from(format!("{}.idsig", v4_apk.display()));
+    fs::write(&idsig, b"invalid-or-stub-idsig").unwrap();
+    let mock_v4 = write_mock_apksigner(
+        &base,
+        "apksigner_v4.sh",
+        r#"if echo "$*" | grep -q -- "--v4-signature-file"; then
+  echo "DOES NOT VERIFY" >&2
+  echo "ERROR: v4 signature invalid" >&2
+  exit 1
+fi
+exit 0"#,
+    );
+    let r_v4 = verify_single_apk(
+        &v4_apk,
+        &VerifyOptions {
+            apksigner_override: Some(Some(mock_v4)),
+            ..VerifyOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(r_v4.schemes.v4_idsig_present);
+    assert_eq!(r_v4.status, SignatureStatus::Invalid);
+
+    // 4. P4-SEC-03: apksigner timeout -> IncompleteAnalysis, child terminated
+    let mock_hang = write_mock_apksigner(&base, "apksigner_hang.sh", "sleep 5");
+    let r_to = verify_single_apk(
+        &v4_apk,
+        &VerifyOptions {
+            apksigner_override: Some(Some(mock_hang)),
+            timeout_ms: 100,
+        },
+    )
+    .unwrap();
+    assert_eq!(r_to.status, SignatureStatus::IncompleteAnalysis);
+    assert!(r_to.errors.iter().any(|e| e.contains("timed out")));
+
+    // Keep unused imports quiet in case
+    let mut f = File::open(&v4_apk).unwrap();
+    let _ = f.seek(SeekFrom::Start(0));
+    let mut b = [0u8; 2];
+    let _ = f.read(&mut b);
 }

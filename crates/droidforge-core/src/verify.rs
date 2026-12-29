@@ -9,7 +9,8 @@ use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 use zip::ZipArchive;
 
 const APK_SIG_BLOCK_MAGIC: &[u8; 16] = b"APK Sig Block 42";
@@ -17,6 +18,8 @@ const APK_SIG_V2_BLOCK_ID: u32 = 0x7109_871a;
 const APK_SIG_V3_BLOCK_ID: u32 = 0xf053_68c0;
 const APK_SIG_V31_BLOCK_ID: u32 = 0x1b93_ad61;
 const MAX_SIG_BLOCK_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_APKSIGNER_OUTPUT_BYTES: u64 = 1024 * 1024;
+const DEFAULT_APKSIGNER_TIMEOUT_MS: u64 = 30_000;
 const ZIP_EOCD_MAX_SEARCH: usize = 22 + 65_535;
 const ZIP_EOCD_MIN_BYTES: usize = 22;
 
@@ -88,10 +91,21 @@ pub enum VerifyOutput {
     SplitSet(SplitSetVerifyReport),
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct VerifyOptions {
     /// Override `apksigner` binary path (primarily for testing).
     pub apksigner_override: Option<Option<PathBuf>>,
+    /// Maximum wall-clock time in milliseconds for external `apksigner` invocation.
+    pub timeout_ms: u64,
+}
+
+impl Default for VerifyOptions {
+    fn default() -> Self {
+        Self {
+            apksigner_override: None,
+            timeout_ms: DEFAULT_APKSIGNER_TIMEOUT_MS,
+        }
+    }
 }
 
 pub fn verify_target(path: &Path, options: &VerifyOptions) -> Result<VerifyOutput> {
@@ -180,10 +194,19 @@ pub fn verify_single_apk(path: &Path, options: &VerifyOptions) -> Result<ApkVeri
 
     let mut signers = Vec::new();
     let mut errors = Vec::new();
+    let idsig_path = PathBuf::from(format!("{}.idsig", path.display()));
+    let v4_idsig = if schemes.v4_idsig_present {
+        Some(idsig_path.as_path())
+    } else {
+        None
+    };
+
     let (status, verifier_authority) = if let Some(bin) = apksigner_bin {
         run_apksigner_verify(
             &bin,
             path,
+            v4_idsig,
+            options.timeout_ms,
             &mut schemes,
             &mut signers,
             &mut warnings,
@@ -267,7 +290,26 @@ pub fn verify_split_directory(dir: &Path, options: &VerifyOptions) -> Result<Spl
         {
             has_base_apk = true;
         }
-        let rep = verify_single_apk(p, options)?;
+        let rep = match verify_single_apk(p, options) {
+            Ok(r) => r,
+            Err(e) => {
+                consistency_issues.push(format!("FILE_VERIFY_ERROR ({}): {e}", p.display()));
+                ApkVerifyReport {
+                    path: p.display().to_string(),
+                    size_bytes: fs::symlink_metadata(p).map(|m| m.len()).unwrap_or(0),
+                    file_sha256: String::new(),
+                    package_name: None,
+                    version_code: None,
+                    version_name: None,
+                    status: SignatureStatus::Invalid,
+                    verifier_authority: "split-set-precheck".to_string(),
+                    schemes: SignatureSchemes::default(),
+                    signers: Vec::new(),
+                    warnings: Vec::new(),
+                    errors: vec![e.to_string()],
+                }
+            }
+        };
         if let Some(pkg) = &rep.package_name {
             packages.insert(pkg.clone());
         }
@@ -414,35 +456,81 @@ fn probe_apk_signature_metadata(
             && &footer[8..24] == APK_SIG_BLOCK_MAGIC
         {
             let block_size_of_block = u64::from_le_bytes(footer[0..8].try_into().unwrap_or([0; 8]));
-            if (24..=MAX_SIG_BLOCK_BYTES).contains(&block_size_of_block)
-                && let Some(block_start) = cd_offset.checked_sub(block_size_of_block + 8)
+            if !(24..=MAX_SIG_BLOCK_BYTES).contains(&block_size_of_block) {
+                warnings.push(format!(
+                    "MALFORMED_APK_SIG_BLOCK: invalid block size {block_size_of_block} bytes"
+                ));
+                return Ok(schemes);
+            }
+
+            let Some(total_len) = block_size_of_block.checked_add(8) else {
+                warnings.push("MALFORMED_APK_SIG_BLOCK: block size overflow".to_string());
+                return Ok(schemes);
+            };
+            let Some(block_start) = cd_offset.checked_sub(total_len) else {
+                warnings.push(
+                    "MALFORMED_APK_SIG_BLOCK: block start underflows file offset".to_string(),
+                );
+                return Ok(schemes);
+            };
+            let Ok(total_len_usize) = usize::try_from(total_len) else {
+                warnings.push("MALFORMED_APK_SIG_BLOCK: block size exceeds usize".to_string());
+                return Ok(schemes);
+            };
+
+            let mut block = vec![0u8; total_len_usize];
+            if file.seek(SeekFrom::Start(block_start)).is_err()
+                || file.read_exact(&mut block).is_err()
+                || block.len() < 32
             {
-                let mut block = vec![0u8; (block_size_of_block + 8) as usize];
-                if file.seek(SeekFrom::Start(block_start)).is_ok()
-                    && file.read_exact(&mut block).is_ok()
-                    && block.len() >= 32
-                {
-                    let pairs = &block[8..block.len() - 24];
-                    let mut pos = 0usize;
-                    while pos + 12 <= pairs.len() {
-                        let pair_len =
-                            u64::from_le_bytes(pairs[pos..pos + 8].try_into().unwrap_or([0; 8]))
-                                as usize;
-                        if pair_len < 4 || pos + 8 + pair_len > pairs.len() {
-                            break;
-                        }
-                        let id = u32::from_le_bytes(
-                            pairs[pos + 8..pos + 12].try_into().unwrap_or([0; 4]),
-                        );
-                        match id {
-                            APK_SIG_V2_BLOCK_ID => schemes.v2_block_present = true,
-                            APK_SIG_V3_BLOCK_ID => schemes.v3_block_present = true,
-                            APK_SIG_V31_BLOCK_ID => schemes.v31_block_present = true,
-                            _ => {}
-                        }
-                        pos += 8 + pair_len;
-                    }
+                warnings.push("MALFORMED_APK_SIG_BLOCK: failed reading signing block".to_string());
+                return Ok(schemes);
+            }
+
+            let header_size = u64::from_le_bytes(block[0..8].try_into().unwrap_or([0; 8]));
+            if header_size != block_size_of_block {
+                warnings.push(format!(
+                    "MALFORMED_APK_SIG_BLOCK: leading size ({header_size}) != trailing size ({block_size_of_block})"
+                ));
+                return Ok(schemes);
+            }
+
+            let pairs = &block[8..block.len() - 24];
+            let mut pos = 0usize;
+            while pos + 8 <= pairs.len() {
+                let pair_len_u64 =
+                    u64::from_le_bytes(pairs[pos..pos + 8].try_into().unwrap_or([0; 8]));
+                let Ok(pair_len) = usize::try_from(pair_len_u64) else {
+                    warnings.push(
+                        "MALFORMED_APK_SIG_BLOCK_PAIR: pair length overflows usize".to_string(),
+                    );
+                    break;
+                };
+                let Some(val_start) = pos.checked_add(8) else {
+                    warnings.push("MALFORMED_APK_SIG_BLOCK_PAIR: offset overflow".to_string());
+                    break;
+                };
+                let Some(next_pos) = val_start.checked_add(pair_len) else {
+                    warnings.push("MALFORMED_APK_SIG_BLOCK_PAIR: pair end overflow".to_string());
+                    break;
+                };
+                if pair_len < 4 || next_pos > pairs.len() {
+                    warnings.push(
+                        "MALFORMED_APK_SIG_BLOCK_PAIR: truncated or invalid ID-value pair"
+                            .to_string(),
+                    );
+                    break;
                 }
+                let id = u32::from_le_bytes(
+                    pairs[val_start..val_start + 4].try_into().unwrap_or([0; 4]),
+                );
+                match id {
+                    APK_SIG_V2_BLOCK_ID => schemes.v2_block_present = true,
+                    APK_SIG_V3_BLOCK_ID => schemes.v3_block_present = true,
+                    APK_SIG_V31_BLOCK_ID => schemes.v31_block_present = true,
+                    _ => {}
+                }
+                pos = next_pos;
             }
         }
     }
@@ -477,29 +565,48 @@ fn find_zip_cd_offset(file: &mut File, file_size: u64) -> Option<u64> {
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_apksigner_verify(
     apksigner_bin: &Path,
     apk_path: &Path,
+    v4_idsig: Option<&Path>,
+    timeout_ms: u64,
     schemes: &mut SignatureSchemes,
     signers: &mut Vec<SignerCertInfo>,
     warnings: &mut Vec<String>,
     errors: &mut Vec<String>,
 ) -> (SignatureStatus, String) {
     let authority = format!("apksigner ({})", apksigner_bin.display());
-    let output = match Command::new(apksigner_bin)
-        .args(["verify", "--verbose", "--print-certs", "--"])
-        .arg(apk_path)
-        .output()
-    {
-        Ok(out) => out,
-        Err(e) => {
-            errors.push(format!("failed executing apksigner: {e}"));
-            return (SignatureStatus::IncompleteAnalysis, authority);
-        }
+    let mut cmd = Command::new(apksigner_bin);
+    cmd.args(["verify", "--verbose", "--print-certs"]);
+    if let Some(idsig) = v4_idsig {
+        cmd.arg("--v4-signature-file").arg(idsig);
+    }
+    cmd.arg("--").arg(apk_path);
+
+    let (status_opt, stdout_bytes, stderr_bytes, timed_out) =
+        match run_command_with_timeout(cmd, Duration::from_millis(timeout_ms)) {
+            Ok(res) => (res.status, res.stdout, res.stderr, res.timed_out),
+            Err(e) => {
+                errors.push(format!("failed executing apksigner: {e}"));
+                return (SignatureStatus::IncompleteAnalysis, authority);
+            }
+        };
+
+    if timed_out {
+        errors.push(format!(
+            "apksigner timed out after {timeout_ms} ms and was terminated"
+        ));
+        return (SignatureStatus::IncompleteAnalysis, authority);
+    }
+
+    let Some(exit_status) = status_opt else {
+        errors.push("apksigner exited without status".to_string());
+        return (SignatureStatus::IncompleteAnalysis, authority);
     };
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
+    let stderr = String::from_utf8_lossy(&stderr_bytes);
 
     let mut saw_verifies = false;
     for line in stdout.lines() {
@@ -545,12 +652,12 @@ fn run_apksigner_verify(
         }
         if trimmed.starts_with("WARNING:") {
             warnings.push(trimmed.to_string());
-        } else if !output.status.success() {
+        } else if !exit_status.success() {
             errors.push(trimmed.to_string());
         }
     }
 
-    if output.status.success() {
+    if exit_status.success() {
         if saw_verifies {
             (SignatureStatus::Verified, authority)
         } else {
@@ -559,10 +666,67 @@ fn run_apksigner_verify(
         }
     } else {
         if errors.is_empty() {
-            errors.push(format!("apksigner exited with status {}", output.status));
+            errors.push(format!("apksigner exited with status {exit_status}"));
         }
         (SignatureStatus::Invalid, authority)
     }
+}
+
+struct TimedCommandOutput {
+    status: Option<std::process::ExitStatus>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    timed_out: bool,
+}
+
+fn run_command_with_timeout(
+    mut cmd: Command,
+    timeout: Duration,
+) -> std::io::Result<TimedCommandOutput> {
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stdout_pipe {
+            let _ = pipe.take(MAX_APKSIGNER_OUTPUT_BYTES).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stderr_pipe {
+            let _ = pipe.take(MAX_APKSIGNER_OUTPUT_BYTES).read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait()? {
+            Some(s) => break Some(s),
+            None => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    };
+
+    let stdout_bytes = out_handle.join().unwrap_or_default();
+    let stderr_bytes = err_handle.join().unwrap_or_default();
+    Ok(TimedCommandOutput {
+        status,
+        stdout: stdout_bytes,
+        stderr: stderr_bytes,
+        timed_out,
+    })
 }
 
 fn parse_bool_str(s: &str) -> Option<bool> {
