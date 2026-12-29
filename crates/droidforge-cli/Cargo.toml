@@ -1,0 +1,16 @@
+[package]
+name = "droidforge-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CLI for DroidForge (Phase 1: doctor & identify)"
+
+[[bin]]
+name = "droidforge"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+droidforge-core = { path = "../droidforge-core" }
+serde_json.workspace = true

@@ -1,0 +1,17 @@
+[package]
+name = "droidforge-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Core library for DroidForge Android package diagnostics and identification"
+
+[dependencies]
+chrono.workspace = true
+goblin.workspace = true
+hex.workspace = true
+infer.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+zip.workspace = true
