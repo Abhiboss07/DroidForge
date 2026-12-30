@@ -1,10 +1,14 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use droidforge_core::archive::{ExtractOptions, extract_archive};
+use droidforge_core::device::{AdbOptions, inspect_device, list_devices};
 use droidforge_core::doctor::run_doctor;
 use droidforge_core::error::DroidForgeError;
 use droidforge_core::identify::{IdentifyOptions, identify_file};
 use droidforge_core::inspect::{InspectionDetails, inspect_package};
+use droidforge_core::installer::{
+    InstallerScanOptions, inspect_apk_obb, install_game, prepare_apk_obb,
+};
 use droidforge_core::report::JsonEnvelope;
 use droidforge_core::scanner::{ScanOptions, ScanOutput, Verdict, scan_target};
 use droidforge_core::verify::{SignatureStatus, VerifyOptions, VerifyOutput, verify_target};
@@ -105,6 +109,93 @@ enum Commands {
         /// Write JSON report to a file in addition to stdout
         #[arg(long)]
         out: Option<PathBuf>,
+    },
+    /// Manage connected Android devices via ADB
+    Device {
+        #[command(subcommand)]
+        action: DeviceCommands,
+    },
+    /// Inspect, prepare, and install APK + OBB games via USB ADB
+    Install {
+        #[command(subcommand)]
+        action: InstallCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum DeviceCommands {
+    /// List connected ADB devices and their authorization states
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect Android version, SDK, ABIs, and /sdcard storage of a connected device
+    Inspect {
+        /// ADB device serial (required if multiple devices are connected)
+        #[arg(long)]
+        device: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum InstallCommands {
+    /// Inspect and security-scan a standalone APK + OBB ZIP before installation
+    Inspect {
+        #[arg(long)]
+        apk: PathBuf,
+        #[arg(long)]
+        obb: PathBuf,
+        #[arg(long)]
+        no_clamav: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Safely extract and hash OBB files to a controlled working directory
+    Prepare {
+        #[arg(long)]
+        apk: PathBuf,
+        #[arg(long)]
+        obb: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        no_clamav: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Install an APK + OBB game onto an Android device via ADB after security scanning
+    Game {
+        #[arg(long)]
+        apk: PathBuf,
+        #[arg(long)]
+        obb: PathBuf,
+        /// ADB device serial (required if multiple devices are connected)
+        #[arg(long)]
+        device: Option<String>,
+        /// Working directory for temporary OBB extraction
+        #[arg(long)]
+        work_dir: Option<PathBuf>,
+        /// Keep prepared OBB directory after installation
+        #[arg(long)]
+        keep_prepared: bool,
+        /// Overwrite existing OBB files on the device
+        #[arg(long)]
+        overwrite_obb: bool,
+        /// Skip remote SHA-256 verification (verifies size only; marks integrity incomplete)
+        #[arg(long)]
+        skip_remote_hash: bool,
+        /// Timeout in milliseconds for remote SHA-256 verification (default: 600000 = 10 min)
+        #[arg(long)]
+        remote_hash_timeout_ms: Option<u64>,
+        /// Skip interactive confirmation prompt (MALICIOUS_MATCH still hard-blocks)
+        #[arg(long)]
+        yes: bool,
+        #[arg(long)]
+        no_clamav: bool,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -482,5 +573,246 @@ fn run() -> Result<ExitCode> {
             };
             Ok(ExitCode::from(code))
         }
+        Commands::Device { action } => match action {
+            DeviceCommands::List { json } => {
+                let devs = list_devices(&AdbOptions::default())?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&JsonEnvelope::new("device-list", &devs))?
+                    );
+                } else if devs.is_empty() {
+                    println!("No ADB devices attached.");
+                } else {
+                    for d in &devs {
+                        println!(
+                            "  {} [{}] model={} product={}",
+                            d.serial,
+                            d.raw_state,
+                            d.model.as_deref().unwrap_or("-"),
+                            d.product.as_deref().unwrap_or("-")
+                        );
+                    }
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            DeviceCommands::Inspect { device, json } => {
+                let rep = inspect_device(device.as_deref(), &AdbOptions::default())?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&JsonEnvelope::new("device-inspect", &rep))?
+                    );
+                } else {
+                    println!("Device:       {}", rep.serial);
+                    println!(
+                        "Model:        {} {}",
+                        rep.manufacturer.as_deref().unwrap_or("-"),
+                        rep.model.as_deref().unwrap_or("-")
+                    );
+                    println!(
+                        "Android:      {} (SDK {:?})",
+                        rep.android_version.as_deref().unwrap_or("-"),
+                        rep.sdk_level
+                    );
+                    println!("ABIs:         {:?}", rep.abis);
+                    if let Some(st) = &rep.storage {
+                        println!(
+                            "Storage:      {} available / {} total bytes ({})",
+                            st.available_bytes, st.total_bytes, st.mount_path
+                        );
+                    }
+                    for w in &rep.warnings {
+                        println!("WARNING:      {w}");
+                    }
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+        },
+        Commands::Install { action } => match action {
+            InstallCommands::Inspect {
+                apk,
+                obb,
+                no_clamav,
+                json,
+            } => {
+                let mut opts = InstallerScanOptions::default();
+                opts.scan.use_clamav = !no_clamav;
+                let rep = inspect_apk_obb(&apk, &obb, &opts)?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&JsonEnvelope::new("install-inspect", &rep))?
+                    );
+                } else {
+                    println!(
+                        "Package:      {} (v{} / code {:?})",
+                        rep.summary.package_name,
+                        rep.summary.version_name.as_deref().unwrap_or("-"),
+                        rep.summary.version_code
+                    );
+                    println!("APK SHA-256:  {}", rep.summary.apk_sha256);
+                    println!("OBB SHA-256:  {}", rep.summary.obb_zip_sha256);
+                    println!(
+                        "OBB Entries:  {} ({} bytes uncompressed)",
+                        rep.obb_entries.len(),
+                        rep.summary.total_obb_uncompressed_bytes
+                    );
+                    println!("Signature:    {:?}", rep.summary.apk_signature_status);
+                    println!(
+                        "Scan Verdict: {:?} (APK={:?}, OBB={:?}, Coverage={:?})",
+                        rep.summary.overall_verdict,
+                        rep.summary.apk_scan_verdict,
+                        rep.summary.obb_scan_verdict,
+                        rep.summary.obb_scan_coverage
+                    );
+                    println!("Status:       {}", rep.summary.analysis_status_summary);
+                    if rep.summary.blocked_by_malware_policy {
+                        println!(
+                            "BLOCKED:      MALICIOUS_MATCH detected — installation is unconditionally blocked."
+                        );
+                    }
+                }
+                Ok(ExitCode::from(if rep.summary.blocked_by_malware_policy {
+                    2
+                } else {
+                    0
+                }))
+            }
+            InstallCommands::Prepare {
+                apk,
+                obb,
+                out,
+                no_clamav,
+                json,
+            } => {
+                let mut opts = InstallerScanOptions {
+                    show_progress: !json,
+                    ..InstallerScanOptions::default()
+                };
+                opts.scan.use_clamav = !no_clamav;
+                let manifest = prepare_apk_obb(&apk, &obb, &out, &opts)?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&JsonEnvelope::new(
+                            "install-prepare",
+                            &manifest
+                        ))?
+                    );
+                } else {
+                    println!(
+                        "Prepared {} OBB file(s) ({} bytes) for {}",
+                        manifest.prepared_obbs.len(),
+                        manifest.total_prepared_bytes,
+                        manifest.package_name
+                    );
+                    println!("Manifest: {}", manifest.manifest_path);
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            InstallCommands::Game {
+                apk,
+                obb,
+                device,
+                work_dir,
+                keep_prepared,
+                overwrite_obb,
+                skip_remote_hash,
+                remote_hash_timeout_ms,
+                yes,
+                no_clamav,
+                json,
+            } => {
+                let mut opts = InstallerScanOptions {
+                    keep_prepared,
+                    overwrite_obb,
+                    skip_remote_hash,
+                    show_progress: !json,
+                    ..InstallerScanOptions::default()
+                };
+                opts.scan.use_clamav = !no_clamav;
+                if let Some(t) = remote_hash_timeout_ms {
+                    opts.remote_hash_timeout_ms = t;
+                }
+                let wd = work_dir.unwrap_or_else(std::env::temp_dir);
+
+                let confirmed = if yes {
+                    true
+                } else {
+                    // Show pre-install security summary and ask explicit confirmation
+                    let pre = inspect_apk_obb(&apk, &obb, &opts)?;
+                    if pre.summary.blocked_by_malware_policy {
+                        eprintln!(
+                            "BLOCKED: MALICIOUS_MATCH detected in APK or OBB. Installation cannot proceed."
+                        );
+                        return Ok(ExitCode::from(2));
+                    }
+                    eprintln!("=== Pre-Install Security Report ===");
+                    eprintln!(
+                        "Package:    {} ({} / {:?})",
+                        pre.summary.package_name,
+                        pre.summary.apk_filename,
+                        pre.summary.version_code
+                    );
+                    eprintln!("APK SHA256: {}", pre.summary.apk_sha256);
+                    eprintln!("OBB SHA256: {}", pre.summary.obb_zip_sha256);
+                    eprintln!("Signature:  {:?}", pre.summary.apk_signature_status);
+                    eprintln!(
+                        "Verdict:    {:?} (Coverage: {:?}, ClamAV: {})",
+                        pre.summary.overall_verdict,
+                        pre.summary.obb_scan_coverage,
+                        pre.apk_clamav_status
+                    );
+                    eprintln!("Status:     {}", pre.summary.analysis_status_summary);
+                    eprintln!(
+                        "Req Space:  {} bytes",
+                        pre.summary.estimated_device_required_bytes
+                    );
+                    eprint!("Proceed with installation onto device? [y/N]: ");
+                    let mut ans = String::new();
+                    std::io::stdin().read_line(&mut ans)?;
+                    matches!(ans.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+                };
+
+                let rep = install_game(
+                    &apk,
+                    &obb,
+                    &wd,
+                    device.as_deref(),
+                    confirmed,
+                    &AdbOptions::default(),
+                    &opts,
+                )?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&JsonEnvelope::new("install-game", &rep))?
+                    );
+                } else {
+                    println!(
+                        "Install Success: {} (APK={}, OBB={}, RemoteIntegrity={})",
+                        rep.overall_success,
+                        rep.apk_installed,
+                        rep.obb_transferred,
+                        rep.remote_integrity_verified
+                    );
+                    for s in &rep.stages {
+                        println!("  [{:?}] {}: {}", s.status, s.stage, s.detail);
+                    }
+                    for g in &rep.owner_guidance {
+                        println!("  {g}");
+                    }
+                }
+                let code = if rep.security_summary.blocked_by_malware_policy {
+                    2
+                } else if rep.overall_success {
+                    0
+                } else {
+                    1
+                };
+                Ok(ExitCode::from(code))
+            }
+        },
     }
 }

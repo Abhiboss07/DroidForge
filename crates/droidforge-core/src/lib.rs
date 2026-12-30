@@ -1,9 +1,11 @@
 pub mod archive;
 pub mod axml;
+pub mod device;
 pub mod doctor;
 pub mod error;
 pub mod identify;
 pub mod inspect;
+pub mod installer;
 pub mod report;
 pub mod scanner;
 pub mod verify;

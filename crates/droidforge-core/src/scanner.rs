@@ -294,7 +294,7 @@ pub fn scan_target(path: &Path, options: &ScanOptions) -> Result<ScanOutput> {
     Ok(ScanOutput::SingleFile(Box::new(rep)))
 }
 
-fn compile_ruleset(options: &ScanOptions) -> Result<(Rules, usize, Vec<String>)> {
+pub(crate) fn compile_ruleset(options: &ScanOptions) -> Result<(Rules, usize, Vec<String>)> {
     let mut compiler = Compiler::new();
     let mut sources_count = 0usize;
     let mut warnings = Vec::new();
@@ -851,7 +851,7 @@ fn scan_sevenz_entries(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn scan_zip_entries<R: Read + Seek>(
+pub(crate) fn scan_zip_entries<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     scanner: &mut Scanner<'_>,
     container_label: &str,
@@ -1007,7 +1007,7 @@ fn scan_zip_entries<R: Read + Seek>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_yara_on_buffer(
+pub(crate) fn run_yara_on_buffer(
     scanner: &mut Scanner<'_>,
     buf: &[u8],
     location: &str,
@@ -1102,7 +1102,7 @@ fn handle_yara_scan_result(
     }
 }
 
-fn run_optional_clamav(
+pub(crate) fn run_optional_clamav(
     path: &Path,
     deadline: Instant,
     options: &ScanOptions,
@@ -1191,7 +1191,7 @@ fn run_optional_clamav(
     }
 }
 
-fn aggregate_verdict(findings: &[ScanFinding], has_incomplete: bool) -> Verdict {
+pub(crate) fn aggregate_verdict(findings: &[ScanFinding], has_incomplete: bool) -> Verdict {
     if findings
         .iter()
         .any(|f| f.category == "yara-malicious" || f.engine == "clamav")
@@ -1213,7 +1213,7 @@ fn aggregate_verdict(findings: &[ScanFinding], has_incomplete: bool) -> Verdict 
     Verdict::NoKnownThreatsFound
 }
 
-fn combine_verdicts(a: Verdict, b: Verdict) -> Verdict {
+pub(crate) fn combine_verdicts(a: Verdict, b: Verdict) -> Verdict {
     a.max(b)
 }
 
