@@ -113,7 +113,7 @@ fn build_preflight(
     }
 }
 
-fn query_available_disk_bytes(path: &Path) -> Option<u64> {
+pub(crate) fn query_available_disk_bytes(path: &Path) -> Option<u64> {
     let mut probe = path;
     while !probe.exists() {
         probe = probe.parent()?;
@@ -515,7 +515,7 @@ fn extract_7z(
     })
 }
 
-fn is_unix_symlink_mode(mode: Option<u32>) -> bool {
+pub(crate) fn is_unix_symlink_mode(mode: Option<u32>) -> bool {
     matches!(mode, Some(m) if (m & 0o170_000) == 0o120_000)
 }
 
@@ -620,7 +620,7 @@ fn stream_atomic_bounded_write<R: Read + ?Sized>(
     }
 }
 
-fn ensure_safe_dir(dir: &Path, canon_out: &Path) -> Result<()> {
+pub(crate) fn ensure_safe_dir(dir: &Path, canon_out: &Path) -> Result<()> {
     fs::create_dir_all(dir)?;
     let canon_dir = fs::canonicalize(dir)?;
     if !canon_dir.starts_with(canon_out) {
@@ -632,7 +632,7 @@ fn ensure_safe_dir(dir: &Path, canon_out: &Path) -> Result<()> {
     Ok(())
 }
 
-fn reject_if_existing_symlink(path: &Path) -> Result<()> {
+pub(crate) fn reject_if_existing_symlink(path: &Path) -> Result<()> {
     if let Ok(meta) = fs::symlink_metadata(path)
         && meta.file_type().is_symlink()
     {
@@ -644,7 +644,7 @@ fn reject_if_existing_symlink(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn sanitize_entry_path(raw: &str) -> Result<PathBuf> {
+pub(crate) fn sanitize_entry_path(raw: &str) -> Result<PathBuf> {
     if raw.is_empty() {
         return Err(DroidForgeError::SecurityViolation(
             "empty archive entry path".to_string(),
